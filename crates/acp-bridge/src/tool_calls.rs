@@ -38,6 +38,25 @@ fn has_diff(content: &[acp::ToolCallContent]) -> bool {
         .any(|content| matches!(content, acp::ToolCallContent::Diff(_)))
 }
 
+/// Whether the agent announced the call before its input arrived.
+/// claude-agent-acp sends a call as soon as the model starts it, with an empty
+/// `rawInput` and a placeholder title ("Terminal" for a command), and refines
+/// the title and input as they stream in. The TUI draws a call from its
+/// `item/started` and does not redraw the title later, so the call waits for
+/// its input. A call that runs, produces output or finishes no longer waits.
+pub(crate) fn awaiting_input(call: &acp::ToolCall) -> bool {
+    if call.status != acp::ToolCallStatus::Pending || !output_text(call).is_empty() {
+        return false;
+    }
+    let Some(serde_json::Value::Object(input)) = &call.raw_input else {
+        return false;
+    };
+    match call.kind {
+        acp::ToolKind::Execute => !input.contains_key("command"),
+        _ => input.is_empty(),
+    }
+}
+
 pub(crate) fn classify(call: &acp::ToolCall) -> ItemKind {
     match call.kind {
         acp::ToolKind::Execute => ItemKind::Command,
@@ -194,6 +213,23 @@ fn command_line(call: &acp::ToolCall) -> String {
     from_input.unwrap_or_else(|| call.title.clone())
 }
 
+/// The command line as the TUI should show it. The TUI splits a command
+/// line into words and joins them back with shell quoting, so `ls && cat a`
+/// would read `ls '&&' cat a`. A line that does not survive that round trip
+/// goes as a `bash -lc` script, which the TUI shows exactly as typed.
+fn display_command(line: String) -> String {
+    let round_trips = shlex::split(&line)
+        .and_then(|words| shlex::try_join(words.iter().map(String::as_str)).ok())
+        .is_some_and(|joined| joined == line);
+    if round_trips {
+        return line;
+    }
+    match shlex::try_quote(&line) {
+        Ok(script) => format!("bash -lc {script}"),
+        Err(_) => line,
+    }
+}
+
 fn exit_code(call: &acp::ToolCall) -> Option<i32> {
     let from_output = call.raw_output.as_ref().and_then(|output| {
         ["exit_code", "exitCode", "code"]
@@ -244,7 +280,7 @@ pub(crate) fn payload(
                 id: item_id.to_string(),
                 plugin_id: None,
                 script_path: None,
-                command,
+                command: display_command(command),
                 cwd: LegacyAppPathString::from_path(cwd),
                 process_id: None,
                 source: CommandExecutionSource::Agent,
@@ -735,6 +771,28 @@ mod tests {
         assert_eq!(unfence("plain ```x```"), "plain ```x```");
         assert_eq!(unfence("````\n```\nx\n```\n````"), "```\nx\n```");
         assert_eq!(unfence("```\n```"), "");
+    }
+
+    #[test]
+    fn command_lines_reach_the_tui_as_typed() {
+        // What the TUI does to show a command (exec_command.rs).
+        fn shown(command: &str) -> String {
+            let words = shlex::split(command).expect("words");
+            match &words[..] {
+                [shell, flag, script] if shell == "bash" && flag == "-lc" => script.clone(),
+                _ => shlex::try_join(words.iter().map(String::as_str)).expect("join"),
+            }
+        }
+        for line in [
+            "ls -la",
+            "ls -la && cat a.txt",
+            "cat a.txt | wc -l > n",
+            "echo \"it's\" 'a b'",
+            "git status; git diff",
+        ] {
+            assert_eq!(shown(&display_command(line.to_string())), line);
+        }
+        assert_eq!(display_command("ls -la".to_string()), "ls -la");
     }
 
     #[test]
