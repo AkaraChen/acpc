@@ -465,68 +465,109 @@ pub(crate) fn on_elicitation(
         .agents
         .profile(agent)
         .map_or_else(|| agent.to_string(), |profile| profile.name.clone());
-    let elicitation = match &request.mode {
+    let ask = Ask {
+        key: AgentRequestKey::new(agent, &connection, id),
+        connection: Arc::downgrade(&connection),
+        thread_id,
+        turn_id,
+        server_name,
+    };
+    match &request.mode {
         acp::ElicitationMode::Form(form) => {
-            let Some((requested_schema, message)) =
-                mcp_schema(&form.requested_schema, &request.message)
+            let Some(McpForm {
+                schema,
+                message,
+                others,
+            }) = mcp_form(&form.requested_schema, &request.message)
             else {
                 tracing::warn!(%agent, "elicitation schema cannot be shown; cancelling");
                 cancel();
                 return;
             };
-            McpServerElicitationRequest::Form {
+            let request = McpServerElicitationRequest::Form {
                 meta: None,
-                message,
-                requested_schema,
-            }
+                message: message.clone(),
+                requested_schema: schema,
+            };
+            ask_user(
+                bridge,
+                ask,
+                request,
+                Box::new(move |bridge, ask, response| {
+                    on_form_answer(bridge, ask, response, message, others);
+                }),
+            );
         }
-        acp::ElicitationMode::Url(url) => McpServerElicitationRequest::Url {
-            meta: None,
-            message: request.message.clone(),
-            url: url.url.clone(),
-            elicitation_id: url.elicitation_id.to_string(),
-        },
-        _ => {
-            cancel();
-            return;
+        acp::ElicitationMode::Url(url) => {
+            let request = McpServerElicitationRequest::Url {
+                meta: None,
+                message: request.message.clone(),
+                url: url.url.clone(),
+                elicitation_id: url.elicitation_id.to_string(),
+            };
+            ask_user(
+                bridge,
+                ask,
+                request,
+                Box::new(|_, ask, response| ask.reply(agent_action(response))),
+            );
         }
-    };
+        _ => cancel(),
+    }
+}
+
+/// An agent elicitation on its way to the user, and where the answer goes.
+struct Ask {
+    key: AgentRequestKey,
+    /// The connection that asked; a dead one has nobody left to answer.
+    connection: Weak<AgentConnection>,
+    thread_id: String,
+    turn_id: Option<String>,
+    server_name: String,
+}
+
+impl Ask {
+    fn reply(&self, action: acp::ElicitationAction) {
+        if let Some(connection) = self.connection.upgrade() {
+            connection
+                .respond_elicitation(self.key.id, acp::CreateElicitationResponse::new(action));
+        }
+    }
+}
+
+/// Gets the user's response to a form or URL request, `None` when the
+/// client failed to answer.
+type OnAnswer =
+    Box<dyn FnOnce(&mut Bridge, Ask, Option<McpServerElicitationRequestResponse>) + Send>;
+
+/// Show `request` to the user on behalf of the agent request `ask`. Until
+/// the user answers, the request is pending on its thread (and turn), so the
+/// agent withdrawing it or the turn ending takes it down.
+fn ask_user(
+    bridge: &mut Bridge,
+    ask: Ask,
+    request: McpServerElicitationRequest,
+    on_answer: OnAnswer,
+) {
     let params = McpServerElicitationRequestParams {
-        thread_id: thread_id.clone(),
-        turn_id: turn_id.clone(),
-        server_name,
-        request: elicitation,
+        thread_id: ask.thread_id.clone(),
+        turn_id: ask.turn_id.clone(),
+        server_name: ask.server_name.clone(),
+        request,
     };
-    let key = AgentRequestKey::new(agent, &connection, id);
-    let owner = key.clone();
-    let issuing = Arc::downgrade(&connection);
+    let key = ask.key.clone();
+    let thread_id = ask.thread_id.clone();
+    let turn_id = ask.turn_id.clone();
+    let connection = ask.connection.clone();
     let request_id = bridge.request(
         Some(thread_id.clone()),
         |request_id| ServerRequest::McpServerElicitationRequest { request_id, params },
         Box::new(move |bridge, result| {
-            bridge.agent_requests.remove(&owner);
-            let action = result
+            bridge.agent_requests.remove(&ask.key);
+            let response = result
                 .ok()
-                .and_then(|value| {
-                    serde_json::from_value::<McpServerElicitationRequestResponse>(value).ok()
-                })
-                .map_or(acp::ElicitationAction::Cancel, |response| {
-                    match response.action {
-                        McpServerElicitationAction::Accept => acp::ElicitationAction::Accept(
-                            acp::ElicitationAcceptAction::new().content(
-                                response
-                                    .content
-                                    .and_then(|content| serde_json::from_value(content).ok()),
-                            ),
-                        ),
-                        McpServerElicitationAction::Decline => acp::ElicitationAction::Decline,
-                        McpServerElicitationAction::Cancel => acp::ElicitationAction::Cancel,
-                    }
-                });
-            // Only the connection that asked; a dead one has nobody left.
-            if let Some(connection) = issuing.upgrade() {
-                connection.respond_elicitation(id, acp::CreateElicitationResponse::new(action));
-            }
+                .and_then(|value| serde_json::from_value(value).ok());
+            on_answer(bridge, ask, response);
         }),
     );
     bridge.agent_requests.insert(
@@ -536,19 +577,155 @@ pub(crate) fn on_elicitation(
             thread_id,
             kind: PendingKind::Elicitation,
             turn_id,
-            connection: Arc::downgrade(&connection),
+            connection,
         },
     );
+}
+
+/// The user's response as the agent's elicitation action.
+fn agent_action(response: Option<McpServerElicitationRequestResponse>) -> acp::ElicitationAction {
+    let Some(response) = response else {
+        return acp::ElicitationAction::Cancel;
+    };
+    match response.action {
+        McpServerElicitationAction::Accept => accepted(response.content),
+        McpServerElicitationAction::Decline => acp::ElicitationAction::Decline,
+        McpServerElicitationAction::Cancel => acp::ElicitationAction::Cancel,
+    }
+}
+
+fn accepted(content: Option<serde_json::Value>) -> acp::ElicitationAction {
+    acp::ElicitationAction::Accept(
+        acp::ElicitationAcceptAction::new()
+            .content(content.and_then(|content| serde_json::from_value(content).ok())),
+    )
+}
+
+/// The user answered a form. A select answered "Other…" asks for its
+/// free-text field in a second form; both answers go back as one.
+fn on_form_answer(
+    bridge: &mut Bridge,
+    ask: Ask,
+    response: Option<McpServerElicitationRequestResponse>,
+    message: String,
+    others: Vec<OtherField>,
+) {
+    let mut content = match response {
+        Some(McpServerElicitationRequestResponse {
+            action: McpServerElicitationAction::Accept,
+            content,
+            ..
+        }) => match content {
+            Some(serde_json::Value::Object(content)) => content,
+            _ => serde_json::Map::new(),
+        },
+        response => {
+            ask.reply(agent_action(response));
+            return;
+        }
+    };
+    let picked: Vec<OtherField> = others
+        .into_iter()
+        .filter(|other| take_other_pick(&mut content, &other.select))
+        .collect();
+    let follow_up = (!picked.is_empty())
+        .then(|| {
+            serde_json::from_value::<McpElicitationSchema>(serde_json::json!({
+                "type": "object",
+                "properties": picked
+                    .iter()
+                    .map(|other| (other.text.clone(), other.property.clone()))
+                    .collect::<serde_json::Map<_, _>>(),
+            }))
+            .inspect_err(|err| tracing::warn!(%err, "cannot ask for the Other answer"))
+            .ok()
+        })
+        .flatten();
+    let Some(requested_schema) = follow_up else {
+        ask.reply(accepted(Some(serde_json::Value::Object(content))));
+        return;
+    };
+    let request = McpServerElicitationRequest::Form {
+        meta: None,
+        message,
+        requested_schema,
+    };
+    ask_user(
+        bridge,
+        ask,
+        request,
+        Box::new(move |_, ask, response| {
+            let action = match response {
+                Some(McpServerElicitationRequestResponse {
+                    action: McpServerElicitationAction::Accept,
+                    content: answers,
+                    ..
+                }) => {
+                    if let Some(serde_json::Value::Object(answers)) = answers {
+                        content.extend(answers);
+                    }
+                    accepted(Some(serde_json::Value::Object(content)))
+                }
+                // Declining the text keeps the other answers.
+                Some(McpServerElicitationRequestResponse {
+                    action: McpServerElicitationAction::Decline,
+                    ..
+                }) => accepted(Some(serde_json::Value::Object(content))),
+                _ => acp::ElicitationAction::Cancel,
+            };
+            ask.reply(action);
+        }),
+    );
+}
+
+/// Takes the "Other…" pick out of `select`'s answer. Returns whether it was
+/// picked.
+fn take_other_pick(content: &mut serde_json::Map<String, serde_json::Value>, select: &str) -> bool {
+    match content.get_mut(select) {
+        Some(serde_json::Value::String(pick)) if pick == OTHER_OPTION => {
+            content.remove(select);
+            true
+        }
+        Some(serde_json::Value::Array(picks)) => {
+            let before = picks.len();
+            picks.retain(|pick| pick != OTHER_OPTION);
+            picks.len() != before
+        }
+        _ => false,
+    }
+}
+
+/// Suffix of a select's free-text companion field. claude-agent-acp follows
+/// every AskUserQuestion question with an optional "Other" text field
+/// (`question_<n>_custom`); asked as a field of its own, it puts a text box
+/// after every pick.
+const OTHER_FIELD_SUFFIX: &str = "_custom";
+/// The option that stands in for a folded free-text field.
+const OTHER_OPTION: &str = "acpc/other";
+const OTHER_TITLE: &str = "Other…";
+
+/// A select's free-text companion field, asked for only when the select is
+/// answered with "Other…".
+struct OtherField {
+    select: String,
+    text: String,
+    /// The text field's schema for the follow-up form.
+    property: serde_json::Value,
+}
+
+/// An ACP form as the TUI shows it.
+struct McpForm {
+    schema: McpElicitationSchema,
+    message: String,
+    others: Vec<OtherField>,
 }
 
 /// The ACP form schema as the TUI's MCP-style schema. ACP adds a few
 /// presentation-only keys MCP rejects (schema title/description, string
 /// patterns, `_meta`, option descriptions): the schema text moves into the
-/// message and the rest is dropped.
-fn mcp_schema(
-    schema: &acp::ElicitationSchema,
-    message: &str,
-) -> Option<(McpElicitationSchema, String)> {
+/// message and the rest is dropped. A select's free-text companion field
+/// becomes an "Other…" option of the select.
+fn mcp_form(schema: &acp::ElicitationSchema, message: &str) -> Option<McpForm> {
     let mut value = serde_json::to_value(schema).ok()?;
     let object = value.as_object_mut()?;
     let mut message = message.to_string();
@@ -565,6 +742,7 @@ fn mcp_schema(
         }
     }
     object.remove("_meta");
+    let mut others = Vec::new();
     if let Some(properties) = object
         .get_mut("properties")
         .and_then(serde_json::Value::as_object_mut)
@@ -572,9 +750,95 @@ fn mcp_schema(
         for property in properties.values_mut() {
             strip_property(property);
         }
+        others = fold_other_fields(properties);
+    }
+    if let Some(required) = object
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        required.retain(|id| !others.iter().any(|other| id == other.text.as_str()));
     }
     let schema = serde_json::from_value::<McpElicitationSchema>(value).ok()?;
-    Some((schema, message))
+    Some(McpForm {
+        schema,
+        message,
+        others,
+    })
+}
+
+/// Replaces each free-text field `<id>_custom` that follows a select `<id>`
+/// with an "Other…" option on the select.
+fn fold_other_fields(
+    properties: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<OtherField> {
+    let pairs: Vec<(String, String)> = properties
+        .iter()
+        .filter(|(_, property)| select_options(property).is_some())
+        .filter_map(|(select, _)| {
+            let text = format!("{select}{OTHER_FIELD_SUFFIX}");
+            properties
+                .get(&text)
+                .filter(|property| is_free_text(property))
+                .map(|_| (select.clone(), text))
+        })
+        .collect();
+    let mut others = Vec::new();
+    for (select, text) in pairs {
+        let Some(question) = properties.get_mut(&select) else {
+            continue;
+        };
+        let Some(options) = select_options_mut(question) else {
+            continue;
+        };
+        options.push(serde_json::json!({"const": OTHER_OPTION, "title": OTHER_TITLE}));
+        // The follow-up form shows the text field alone, so it carries the
+        // question's own label rather than the agent's "Other".
+        let title = question
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(OTHER_TITLE)
+            .to_string();
+        let description = question
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "Your answer".to_string(), str::to_string);
+        let property = serde_json::json!({
+            "type": "string",
+            "title": title,
+            "description": description,
+        });
+        others.push(OtherField {
+            select,
+            text,
+            property,
+        });
+    }
+    // `retain` keeps the remaining fields in order.
+    properties.retain(|id, _| !others.iter().any(|other| *id == other.text));
+    others
+}
+
+/// The titled options of a single select (`oneOf`) or a multi-select
+/// (`items.anyOf`).
+fn select_options(property: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    property
+        .get("oneOf")
+        .or_else(|| property.get("items")?.get("anyOf"))?
+        .as_array()
+}
+
+fn select_options_mut(property: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+    if property.get("oneOf").is_some() {
+        return property.get_mut("oneOf")?.as_array_mut();
+    }
+    property.get_mut("items")?.get_mut("anyOf")?.as_array_mut()
+}
+
+fn is_free_text(property: &serde_json::Value) -> bool {
+    property.get("type").and_then(serde_json::Value::as_str) == Some("string")
+        && ["oneOf", "anyOf", "enum", "format"]
+            .iter()
+            .all(|key| property.get(key).is_none())
 }
 
 fn strip_property(property: &mut serde_json::Value) {
@@ -616,6 +880,68 @@ mod tests {
 
     fn option(id: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
         acp::PermissionOption::new(id.to_string(), id, kind)
+    }
+
+    fn form_schema(value: serde_json::Value) -> acp::ElicitationSchema {
+        serde_json::from_value(value).expect("ACP form schema")
+    }
+
+    fn property_ids(form: &McpForm) -> Vec<String> {
+        let value = serde_json::to_value(&form.schema).expect("schema");
+        value["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn other_text_fields_fold_into_their_selects() {
+        let schema = form_schema(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "question_0": {"type": "string", "title": "DB", "oneOf": [
+                    {"const": "Postgres", "title": "Postgres"},
+                ]},
+                "question_0_custom": {"type": "string", "title": "Other"},
+                "name": {"type": "string"},
+                "name_custom": {"type": "string"},
+            },
+            "required": ["question_0", "question_0_custom"],
+        }));
+        let form = mcp_form(&schema, "Please answer").expect("form");
+        assert_eq!(
+            property_ids(&form),
+            vec!["name", "name_custom", "question_0"]
+        );
+        let value = serde_json::to_value(&form.schema).expect("schema");
+        assert_eq!(value["required"], serde_json::json!(["question_0"]));
+        assert_eq!(form.others.len(), 1);
+        assert_eq!(form.others[0].select, "question_0");
+        assert_eq!(form.others[0].text, "question_0_custom");
+        assert_eq!(
+            form.others[0].property,
+            serde_json::json!({"type": "string", "title": "DB", "description": "Your answer"})
+        );
+    }
+
+    #[test]
+    fn other_picks_are_taken_out_of_the_answer() {
+        let mut content = serde_json::json!({
+            "single": OTHER_OPTION,
+            "multi": ["a", OTHER_OPTION],
+            "plain": "a",
+        });
+        let content = content.as_object_mut().expect("object");
+        assert!(take_other_pick(content, "single"));
+        assert!(take_other_pick(content, "multi"));
+        assert!(!take_other_pick(content, "plain"));
+        assert!(!take_other_pick(content, "missing"));
+        assert_eq!(
+            serde_json::Value::Object(content.clone()),
+            serde_json::json!({"multi": ["a"], "plain": "a"})
+        );
     }
 
     #[test]
