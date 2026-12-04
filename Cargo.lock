@@ -31,6 +31,7 @@ dependencies = [
  "pretty_assertions",
  "serde",
  "serde_json",
+ "shlex",
  "similar",
  "tempfile",
  "tokio",
