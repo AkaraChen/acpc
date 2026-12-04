@@ -415,6 +415,161 @@ async fn elicitation_round_trip() {
     assert!(text.contains("Ada"), "{text}");
 }
 
+/// A form shaped like claude-agent-acp's AskUserQuestion: each question is
+/// a select followed by an optional free-text "Other" field.
+fn ask_user_question_scenario() -> Value {
+    json!({
+        "turns": [{
+            "match": "ask",
+            "steps": [{
+                "elicitation": {
+                    "mode": "form",
+                    "sessionId": "{{session_id}}",
+                    "message": "Please answer the following questions.",
+                    "requestedSchema": {"type": "object", "properties": {
+                        "question_0": {"type": "string", "title": "DB", "description": "Which database?", "oneOf": [
+                            {"const": "Postgres", "title": "Postgres"},
+                            {"const": "SQLite", "title": "SQLite"}
+                        ]},
+                        "question_0_custom": {"type": "string", "title": "Other"},
+                        "question_1": {"type": "array", "title": "Features", "items": {"anyOf": [
+                            {"const": "Auth", "title": "Auth"}
+                        ]}},
+                        "question_1_custom": {"type": "string", "title": "Other"}
+                    }}
+                },
+                "on": {
+                    "accept": [{"text": "answers {{elicitation}}"}],
+                    "decline": [{"text": "declined"}],
+                    "cancel": [{"text": "cancelled"}]
+                }
+            }]
+        }]
+    })
+}
+
+async fn agent_text(harness: &mut Harness) -> String {
+    let (items, _) = completed_items(harness).await;
+    items
+        .iter()
+        .filter(|item| item["type"] == "agentMessage")
+        .filter_map(|item| item["text"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn ask_user_question_asks_for_other_text_only_when_other_is_picked() {
+    let mut harness = Harness::start(HarnessConfig {
+        scenario: Some(ask_user_question_scenario()),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let thread_id = harness.start_thread().await;
+
+    // A plain pick: one form, no text box.
+    harness.send_turn(&thread_id, "ask").await;
+    let request = harness.next("mcpServer/elicitation/request").await;
+    let schema = &request["params"]["requestedSchema"];
+    let properties = schema["properties"].as_object().expect("properties");
+    assert_eq!(
+        properties.keys().collect::<Vec<_>>(),
+        vec!["question_0", "question_1"]
+    );
+    assert_eq!(
+        properties["question_0"]["oneOf"][2],
+        json!({"const": "acpc/other", "title": "Other…"})
+    );
+    assert_eq!(
+        properties["question_1"]["items"]["anyOf"][1],
+        json!({"const": "acpc/other", "title": "Other…"})
+    );
+    harness
+        .respond(
+            request["id"].clone(),
+            json!({"action": "accept", "content": {"question_0": "SQLite", "question_1": ["Auth"]}, "_meta": null}),
+        )
+        .await;
+    let text = agent_text(&mut harness).await;
+    assert_eq!(
+        text,
+        r#"answers {"question_0":"SQLite","question_1":["Auth"]}"#
+    );
+
+    // "Other…": a second form asks for the text of those questions only.
+    harness.send_turn(&thread_id, "ask").await;
+    let request = harness.next("mcpServer/elicitation/request").await;
+    harness
+        .respond(
+            request["id"].clone(),
+            json!({"action": "accept", "content": {"question_0": "acpc/other", "question_1": ["Auth"]}, "_meta": null}),
+        )
+        .await;
+    let follow_up = harness.next("mcpServer/elicitation/request").await;
+    let properties = follow_up["params"]["requestedSchema"]["properties"]
+        .as_object()
+        .expect("properties");
+    assert_eq!(
+        properties.keys().collect::<Vec<_>>(),
+        vec!["question_0_custom"]
+    );
+    assert_eq!(properties["question_0_custom"]["title"], "DB");
+    assert_eq!(
+        properties["question_0_custom"]["description"],
+        "Which database?"
+    );
+    harness
+        .respond(
+            follow_up["id"].clone(),
+            json!({"action": "accept", "content": {"question_0_custom": "MySQL"}, "_meta": null}),
+        )
+        .await;
+    let text = agent_text(&mut harness).await;
+    assert_eq!(
+        text,
+        r#"answers {"question_0_custom":"MySQL","question_1":["Auth"]}"#
+    );
+
+    // A multi-select keeps its picks next to the typed answer.
+    harness.send_turn(&thread_id, "ask").await;
+    let request = harness.next("mcpServer/elicitation/request").await;
+    harness
+        .respond(
+            request["id"].clone(),
+            json!({"action": "accept", "content": {"question_0": "Postgres", "question_1": ["Auth", "acpc/other"]}, "_meta": null}),
+        )
+        .await;
+    let follow_up = harness.next("mcpServer/elicitation/request").await;
+    harness
+        .respond(
+            follow_up["id"].clone(),
+            json!({"action": "accept", "content": {"question_1_custom": "SSO"}, "_meta": null}),
+        )
+        .await;
+    let text = agent_text(&mut harness).await;
+    assert_eq!(
+        text,
+        r#"answers {"question_0":"Postgres","question_1":["Auth"],"question_1_custom":"SSO"}"#
+    );
+
+    // Cancelling the text form cancels the question.
+    harness.send_turn(&thread_id, "ask").await;
+    let request = harness.next("mcpServer/elicitation/request").await;
+    harness
+        .respond(
+            request["id"].clone(),
+            json!({"action": "accept", "content": {"question_0": "acpc/other"}, "_meta": null}),
+        )
+        .await;
+    let follow_up = harness.next("mcpServer/elicitation/request").await;
+    harness
+        .respond(
+            follow_up["id"].clone(),
+            json!({"action": "cancel", "content": null, "_meta": null}),
+        )
+        .await;
+    assert_eq!(agent_text(&mut harness).await, "cancelled");
+}
+
 #[tokio::test]
 async fn refusal_completes_with_a_warning() {
     let mut harness = Harness::start(HarnessConfig::default()).await;
