@@ -39,6 +39,63 @@ fn has_diff(content: &[acp::ToolCallContent]) -> bool {
         .any(|content| matches!(content, acp::ToolCallContent::Diff(_)))
 }
 
+fn has_terminal_content(content: &[acp::ToolCallContent]) -> bool {
+    content
+        .iter()
+        .any(|content| matches!(content, acp::ToolCallContent::Terminal(_)))
+}
+
+fn has_terminal_meta(meta: Option<&acp::Meta>) -> bool {
+    let Some(meta) = meta else {
+        return false;
+    };
+    [
+        "terminal_info",
+        "terminal_output",
+        "terminal_output_delta",
+        "terminal_exit",
+    ]
+    .iter()
+    .any(|key| meta.contains_key(*key))
+}
+
+pub(crate) fn has_terminal(call: &acp::ToolCall) -> bool {
+    has_terminal_content(&call.content) || has_terminal_meta(call.meta.as_ref())
+}
+
+pub(crate) fn terminal_id(call: &acp::ToolCall) -> Option<String> {
+    if let Some(id) = call.content.iter().find_map(|content| match content {
+        acp::ToolCallContent::Terminal(terminal) => Some(terminal.terminal_id.to_string()),
+        _ => None,
+    }) {
+        return Some(id);
+    }
+    let meta = call.meta.as_ref()?;
+    [
+        "terminal_info",
+        "terminal_output",
+        "terminal_output_delta",
+        "terminal_exit",
+    ]
+    .iter()
+    .find_map(|key| {
+        meta.get(*key)?
+            .get("terminal_id")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Terminal state merged into [`payload`] when a call is backed by a
+/// client-hosted terminal or `_meta.terminal_*` stream.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TerminalSnapshot<'a> {
+    pub(crate) output: Option<&'a str>,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) command: Option<&'a str>,
+}
+
 /// Whether the agent announced the call before its input arrived.
 /// claude-agent-acp sends a call as soon as the model starts it, with an empty
 /// `rawInput` and a placeholder title ("Terminal" for a command), and refines
@@ -64,6 +121,7 @@ pub(crate) fn classify(call: &acp::ToolCall) -> ItemKind {
         acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => ItemKind::FileChange,
         _ if has_diff(&call.content) => ItemKind::FileChange,
         acp::ToolKind::Read if !call.locations.is_empty() => ItemKind::Read,
+        _ if has_terminal(call) => ItemKind::Command,
         _ => ItemKind::Dynamic,
     }
 }
@@ -84,13 +142,18 @@ pub(crate) fn apply_update(call: &mut acp::ToolCall, fields: acp::ToolCallUpdate
         call.name = Some(name);
     }
     if let Some(content) = fields.content {
-        // A later update without a diff (a result text, an empty list) must
-        // not erase the change the call already showed.
-        if !has_diff(&content) && has_diff(&call.content) {
+        // Later updates without a diff or terminal marker (a result text, an
+        // empty list) must not erase what the call already showed.
+        let keep_diff = !has_diff(&content) && has_diff(&call.content);
+        let keep_terminal = !has_terminal_content(&content) && has_terminal_content(&call.content);
+        if keep_diff || keep_terminal {
             let mut kept: Vec<acp::ToolCallContent> = call
                 .content
                 .drain(..)
-                .filter(|content| matches!(content, acp::ToolCallContent::Diff(_)))
+                .filter(|item| {
+                    (keep_diff && matches!(item, acp::ToolCallContent::Diff(_)))
+                        || (keep_terminal && matches!(item, acp::ToolCallContent::Terminal(_)))
+                })
                 .collect();
             kept.extend(content);
             call.content = kept;
@@ -225,7 +288,7 @@ fn unfence(text: &str) -> String {
     body.to_string()
 }
 
-fn command_line(call: &acp::ToolCall) -> String {
+fn command_line(call: &acp::ToolCall, terminal_command: Option<&str>) -> String {
     let from_input = call
         .raw_input
         .as_ref()
@@ -240,7 +303,13 @@ fn command_line(call: &acp::ToolCall) -> String {
             ),
             _ => None,
         });
-    from_input.unwrap_or_else(|| call.title.clone())
+    from_input.unwrap_or_else(|| {
+        if !call.title.is_empty() {
+            call.title.clone()
+        } else {
+            terminal_command.unwrap_or_default().to_string()
+        }
+    })
 }
 
 /// The command line as the TUI should show it. The TUI splits a command
@@ -260,14 +329,22 @@ fn display_command(line: String) -> String {
     }
 }
 
-fn exit_code(call: &acp::ToolCall) -> Option<i32> {
+fn exit_code(call: &acp::ToolCall, output: &str) -> Option<i32> {
     let from_output = call.raw_output.as_ref().and_then(|output| {
         ["exit_code", "exitCode", "code"]
             .iter()
             .find_map(|key| output.get(key).and_then(serde_json::Value::as_i64))
             .and_then(|code| i32::try_from(code).ok())
     });
-    from_output.or(match call.status {
+    let from_prefix = matches!(call.status, acp::ToolCallStatus::Failed)
+        .then(|| {
+            output
+                .strip_prefix("Exit code ")
+                .and_then(|rest| rest.lines().next())
+                .and_then(|code| code.trim().parse::<i32>().ok())
+        })
+        .flatten();
+    from_output.or(from_prefix).or(match call.status {
         acp::ToolCallStatus::Completed => Some(0),
         acp::ToolCallStatus::Failed => Some(1),
         _ => None,
@@ -282,10 +359,11 @@ pub(crate) fn payload(
     outcome: Outcome,
     cwd: &Path,
     duration_ms: Option<i64>,
+    terminal: TerminalSnapshot<'_>,
 ) -> ThreadItemPayload {
     match kind {
         ItemKind::Command | ItemKind::Read => {
-            let command = command_line(call);
+            let command = command_line(call, terminal.command);
             let command_actions = if kind == ItemKind::Read {
                 call.locations
                     .iter()
@@ -303,7 +381,15 @@ pub(crate) fn payload(
                     command: command.clone(),
                 }]
             };
-            let output = output_text(call);
+            let output = match terminal.output {
+                Some(text) if !text.is_empty() => text.to_string(),
+                _ => output_text(call),
+            };
+            let code = if outcome == Outcome::Running {
+                None
+            } else {
+                terminal.exit_code.or_else(|| exit_code(call, &output))
+            };
             ThreadItemPayload::CommandExecution {
                 sandbox_type: None,
                 model_context: None,
@@ -322,11 +408,7 @@ pub(crate) fn payload(
                 },
                 command_actions,
                 aggregated_output: (!output.is_empty()).then_some(output),
-                exit_code: if outcome == Outcome::Running {
-                    None
-                } else {
-                    exit_code(call)
-                },
+                exit_code: code,
                 duration_ms,
             }
         }
@@ -854,7 +936,7 @@ mod tests {
         );
         assert_eq!(call.status, acp::ToolCallStatus::Completed);
         assert_eq!(call.title, "Run");
-        assert_eq!(command_line(&call), "ls");
+        assert_eq!(command_line(&call, None), "ls");
     }
 
     fn diff(path: &str, old: Option<&str>, new: &str) -> acp::ToolCallContent {

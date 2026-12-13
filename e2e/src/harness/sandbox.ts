@@ -83,6 +83,13 @@ export interface AcpAuditEntry {
   msg: Record<string, unknown>;
 }
 
+export type FsCapabilityOption =
+  | boolean
+  | {
+      read_text_file?: boolean;
+      write_text_file?: boolean;
+    };
+
 export interface AgentEntryOptions {
   slug: string;
   name?: string;
@@ -91,6 +98,8 @@ export interface AgentEntryOptions {
   env?: Record<string, string>;
   default_model?: string;
   model_override?: { env?: string; arg?: string };
+  fs?: FsCapabilityOption;
+  terminal?: boolean;
 }
 
 export interface McpServerEntryOptions {
@@ -108,6 +117,12 @@ export interface SandboxOptions {
   defaultAgent?: "claude" | "codex";
   agents?: Array<"claude" | "codex">;
   yolo?: boolean;
+  fs?: FsCapabilityOption;
+  terminal?: boolean;
+  claudeFs?: FsCapabilityOption;
+  claudeTerminal?: boolean;
+  codexFs?: FsCapabilityOption;
+  codexTerminal?: boolean;
   claudeAuth?: boolean;
   codexAuth?: boolean;
   codexModel?: string;
@@ -164,6 +179,20 @@ function tomlStrArray(arr: string[]): string {
   return `[${arr.map(tomlStr).join(", ")}]`;
 }
 
+function tomlFs(fs: FsCapabilityOption): string {
+  if (typeof fs === "boolean") {
+    return fs ? "true" : "false";
+  }
+  const parts: string[] = [];
+  if (fs.read_text_file !== undefined) {
+    parts.push(`read_text_file = ${fs.read_text_file ? "true" : "false"}`);
+  }
+  if (fs.write_text_file !== undefined) {
+    parts.push(`write_text_file = ${fs.write_text_file ? "true" : "false"}`);
+  }
+  return `{ ${parts.join(", ")} }`;
+}
+
 function renderAgentToml(agent: AgentEntryOptions): string {
   const lines: string[] = [
     "[[agents]]",
@@ -187,6 +216,12 @@ function renderAgentToml(agent: AgentEntryOptions): string {
     if (agent.model_override.env !== undefined) parts.push(`env = ${tomlStr(agent.model_override.env)}`);
     if (agent.model_override.arg !== undefined) parts.push(`arg = ${tomlStr(agent.model_override.arg)}`);
     lines.push(`model_override = { ${parts.join(", ")} }`);
+  }
+  if (agent.fs !== undefined) {
+    lines.push(`fs = ${tomlFs(agent.fs)}`);
+  }
+  if (agent.terminal !== undefined) {
+    lines.push(`terminal = ${agent.terminal ? "true" : "false"}`);
   }
   return lines.join("\n");
 }
@@ -418,6 +453,8 @@ export function createSandbox(opts: SandboxOptions = {}): Sandbox {
         env: claudeEnv,
         default_model: opts.claudeDefaultModel,
         model_override: opts.claudeModelOverride,
+        fs: opts.claudeFs,
+        terminal: opts.claudeTerminal,
       });
     } else if (slug === "codex") {
       const codexEnv: Record<string, string> = {
@@ -434,6 +471,8 @@ export function createSandbox(opts: SandboxOptions = {}): Sandbox {
         env: codexEnv,
         default_model: opts.codexDefaultModel,
         model_override: opts.codexModelOverride,
+        fs: opts.codexFs,
+        terminal: opts.codexTerminal,
       });
     }
   }
@@ -450,6 +489,12 @@ export function createSandbox(opts: SandboxOptions = {}): Sandbox {
     }
     if (opts.yolo) {
       configLines.push("yolo = true");
+    }
+    if (opts.fs !== undefined) {
+      configLines.push(`fs = ${tomlFs(opts.fs)}`);
+    }
+    if (opts.terminal !== undefined) {
+      configLines.push(`terminal = ${opts.terminal ? "true" : "false"}`);
     }
     for (const agent of configuredAgents) {
       configLines.push("");

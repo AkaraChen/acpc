@@ -1,7 +1,40 @@
 use agent_client_protocol::v1::schema as acp;
 
+/// Which `fs/*` client methods to advertise and serve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FsOptions {
+    pub read_text_file: bool,
+    pub write_text_file: bool,
+}
+
+impl FsOptions {
+    pub const fn all() -> Self {
+        Self {
+            read_text_file: true,
+            write_text_file: true,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            read_text_file: false,
+            write_text_file: false,
+        }
+    }
+
+    pub const fn any(self) -> bool {
+        self.read_text_file || self.write_text_file
+    }
+}
+
+impl From<bool> for FsOptions {
+    fn from(enabled: bool) -> Self {
+        if enabled { Self::all() } else { Self::none() }
+    }
+}
+
 /// What this client advertises in `initialize`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClientOptions {
     pub name: String,
     pub title: Option<String>,
@@ -9,13 +42,21 @@ pub struct ClientOptions {
     /// Advertise `auth.terminal`. Only set this when the caller can hand an
     /// interactive terminal to a relaunched agent process.
     pub terminal_auth: bool,
+    /// Advertise and serve `fs/read_text_file` / `fs/write_text_file`.
+    /// Disabled by default for backward compatibility.
+    pub fs: FsOptions,
+    /// Advertise and serve `terminal/*` methods and `_meta.terminal_output*`
+    /// streaming capabilities. Disabled by default for backward compatibility.
+    pub terminal: bool,
 }
 
 impl ClientOptions {
     pub(crate) fn client_capabilities(&self) -> acp::ClientCapabilities {
-        // fs/* and terminal/* stay unadvertised: agents then use their own
-        // file system and shell, which is fully spec-compliant.
-        acp::ClientCapabilities::new()
+        let mut caps = acp::ClientCapabilities::new()
+            .fs(acp::FileSystemCapabilities::new()
+                .read_text_file(self.fs.read_text_file)
+                .write_text_file(self.fs.write_text_file))
+            .terminal(self.terminal)
             .auth(acp::AuthCapabilities::new().terminal(self.terminal_auth))
             .elicitation(
                 acp::ElicitationCapabilities::new()
@@ -30,7 +71,17 @@ impl ClientOptions {
                         acp::SessionConfigOptionsCapabilities::new()
                             .boolean(acp::BooleanConfigOptionCapabilities::new()),
                     ),
-            )
+            );
+        if self.terminal {
+            caps = caps.meta(acp::Meta::from_iter([
+                ("terminal_output".to_string(), serde_json::Value::Bool(true)),
+                (
+                    "terminal_output_delta".to_string(),
+                    serde_json::Value::Bool(true),
+                ),
+            ]));
+        }
+        caps
     }
 
     pub(crate) fn client_info(&self) -> acp::Implementation {

@@ -2128,3 +2128,77 @@ async fn model_switch_updates_speed_tiers_and_unshadows_fast_command() {
         .expect("model/list opus");
     assert_eq!(models_opus["data"][0]["serviceTiers"][0]["name"], "Fast");
 }
+
+#[tokio::test]
+async fn per_agent_fs_and_terminal_capabilities_take_effect_across_agent_switch() {
+    let scenario = json!({
+        "turns": [{
+            "match": "caps",
+            "steps": [{"text": "{{client_caps}}"}]
+        }]
+    });
+    let mut harness = Harness::start(HarnessConfig {
+        scenario: Some(scenario),
+        agents: vec![
+            ("alpha".to_string(), "Alpha".to_string()),
+            ("beta".to_string(), "Beta".to_string()),
+        ],
+        agent_capabilities: vec![
+            (
+                "alpha".to_string(),
+                Some(acp_client::FsOptions::none()),
+                Some(false),
+            ),
+            (
+                "beta".to_string(),
+                Some(acp_client::FsOptions {
+                    read_text_file: true,
+                    write_text_file: false,
+                }),
+                Some(true),
+            ),
+        ],
+        ..HarnessConfig::default()
+    })
+    .await;
+
+    let reply_text = |completed: &Value| -> Value {
+        let raw: String = completed["params"]["turn"]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|item| item["type"] == "agentMessage")
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        serde_json::from_str(&raw).expect("caps json")
+    };
+
+    let t_alpha = harness.start_thread_on("alpha").await;
+    harness.send_turn(&t_alpha, "caps").await;
+    let alpha_completed = harness.next("turn/completed").await;
+    let alpha_caps = reply_text(&alpha_completed);
+    assert_eq!(
+        alpha_caps["fs"],
+        json!({"readTextFile": false, "writeTextFile": false})
+    );
+    assert_eq!(alpha_caps["terminal"], json!(false));
+    assert!(alpha_caps.get("_meta").is_none());
+
+    harness
+        .request("acpc/agent/select", json!({"slug": "beta"}))
+        .await
+        .expect("select beta");
+    let t_beta = harness.start_thread_on("beta").await;
+    harness.send_turn(&t_beta, "caps").await;
+    let beta_completed = harness.next("turn/completed").await;
+    let beta_caps = reply_text(&beta_completed);
+    assert_eq!(
+        beta_caps["fs"],
+        json!({"readTextFile": true, "writeTextFile": false})
+    );
+    assert_eq!(beta_caps["terminal"], json!(true));
+    assert_eq!(
+        beta_caps["_meta"],
+        json!({"terminal_output": true, "terminal_output_delta": true})
+    );
+}

@@ -68,6 +68,8 @@ pub struct HarnessConfig {
     pub agents: Vec<(String, String)>,
     /// Per-agent scenarios, by slug.
     pub agent_scenarios: Vec<(String, Value)>,
+    /// Per-agent `fs` / `terminal` capability overrides, by slug.
+    pub agent_capabilities: Vec<(String, Option<acp_client::FsOptions>, Option<bool>)>,
     /// The client runs terminal sign-in (`acpc/terminal/run`).
     pub terminal_auth: bool,
     /// The bridge approves permission requests itself (`--yolo`).
@@ -83,6 +85,7 @@ impl Default for HarnessConfig {
             scenario: None,
             agents: vec![("mock".to_string(), "Mock".to_string())],
             agent_scenarios: Vec::new(),
+            agent_capabilities: Vec::new(),
             terminal_auth: false,
             yolo: false,
             prepare_initial_session: false,
@@ -117,6 +120,12 @@ impl Harness {
                         .expect("write");
                     env.push(("ACPC_MOCK_SCENARIO".to_string(), path.display().to_string()));
                 }
+                let (fs, terminal) = config
+                    .agent_capabilities
+                    .iter()
+                    .find(|(cap_slug, _, _)| cap_slug == slug)
+                    .map(|(_, fs, terminal)| (*fs, *terminal))
+                    .unwrap_or((None, None));
                 AgentProfile {
                     slug: slug.clone(),
                     name: name.clone(),
@@ -127,6 +136,8 @@ impl Harness {
                         env_remove: Vec::new(),
                         cwd: Some(cwd.path().to_path_buf()),
                     },
+                    fs,
+                    terminal,
                 }
             })
             .collect();
@@ -140,6 +151,7 @@ impl Harness {
                 title: None,
                 version: "0.0.0".to_string(),
                 terminal_auth: config.terminal_auth,
+                ..ClientOptions::default()
             },
             mcp_servers: Vec::new(),
             user_agent: "acpc/0.0.0".to_string(),
@@ -149,10 +161,12 @@ impl Harness {
         let exit_sessions = Arc::clone(&options.exit_sessions);
         let initial = if config.prepare_initial_session {
             let profile = &options.agents[0];
-            let (connection, events) =
-                acp_client::AgentConnection::connect(profile.command.clone(), &options.client)
-                    .await
-                    .expect("connect initial mock agent");
+            let (connection, events) = acp_client::AgentConnection::connect(
+                profile.command.clone(),
+                &profile.client_options(&options.client),
+            )
+            .await
+            .expect("connect initial mock agent");
             let session = connection
                 .new_session(acp_client::schema::NewSessionRequest::new(
                     options.default_cwd.as_path().to_path_buf(),

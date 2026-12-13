@@ -326,8 +326,10 @@ describe("剧本 7：流式打断、并发输入排队与故障注入", () => {
           await client.request("turn/start", { threadId, input: [{ type: "text", text: "S7_RETRY_429" }] });
           const done429 = await client.waitForNotification("turn/completed", (p) => p.threadId === threadId, 30_000, m429);
           expect((done429.params.turn as { status: string }).status).toBe("completed");
-          const calls429 = (await emu.getCalls()).filter((c) =>
-            c.messages.some((m) => m.parts.some((p) => p.text?.includes("S7_RETRY_429"))),
+          const calls429 = (await emu.getCalls()).filter(
+            (c) =>
+              c.tools.includes("AskUserQuestion") &&
+              c.messages.some((m) => m.parts.some((p) => p.text?.includes("S7_RETRY_429"))),
           );
           expect(calls429.length).toBeGreaterThanOrEqual(2);
           expect(calls429[0].status).toBe(429);
