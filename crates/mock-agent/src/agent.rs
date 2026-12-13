@@ -216,6 +216,9 @@ impl MockAgent {
         if caps.delete {
             sessions = sessions.delete(acp::SessionDeleteCapabilities::new());
         }
+        if caps.title {
+            sessions = sessions.title(acp::SessionTitleCapabilities::new());
+        }
         let mut agent = acp::AgentCapabilities::new()
             .load_session(caps.load_session)
             .prompt_capabilities(

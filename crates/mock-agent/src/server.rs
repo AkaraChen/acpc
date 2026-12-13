@@ -128,6 +128,15 @@ pub async fn serve(
         .on_receive_request(
             {
                 let agent = a();
+                async move |request: acp::SetSessionTitleRequest, responder, _cx| {
+                    agent.set_session_title(request, responder)
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let agent = a();
                 async move |request: acp::PromptRequest, responder, cx| {
                     prompt::prompt(&agent, request, responder, &cx)
                 }

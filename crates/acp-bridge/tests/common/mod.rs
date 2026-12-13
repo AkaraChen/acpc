@@ -59,7 +59,7 @@ pub struct Harness {
     shutdown: CancellationToken,
     pub state_dir: tempfile::TempDir,
     pub cwd: tempfile::TempDir,
-    pub resumable: Arc<Mutex<HashMap<String, String>>>,
+    pub exit_sessions: Arc<Mutex<HashMap<String, acp_bridge::SessionExitInfo>>>,
 }
 
 pub struct HarnessConfig {
@@ -143,10 +143,10 @@ impl Harness {
             },
             mcp_servers: Vec::new(),
             user_agent: "acpc/0.0.0".to_string(),
-            resumable: Arc::default(),
+            exit_sessions: Arc::default(),
             yolo: config.yolo,
         };
-        let resumable = Arc::clone(&options.resumable);
+        let exit_sessions = Arc::clone(&options.exit_sessions);
         let initial = if config.prepare_initial_session {
             let profile = &options.agents[0];
             let (connection, events) =
@@ -197,7 +197,7 @@ impl Harness {
             shutdown,
             state_dir,
             cwd,
-            resumable,
+            exit_sessions,
         };
         harness
             .request(

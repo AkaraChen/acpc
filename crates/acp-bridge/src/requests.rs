@@ -276,16 +276,7 @@ pub(crate) fn dispatch(bridge: &mut Bridge, conn: ConnectionId, request: ClientR
             delete_thread(bridge, conn, request_id, params.thread_id);
         }
         ClientRequest::ThreadSetName { request_id, params } => {
-            if let Some(thread) = bridge.threads.get_mut(&params.thread_id) {
-                thread.title = Some(params.name.clone());
-            }
-            bridge.respond(conn, request_id, ThreadSetNameResponse {});
-            bridge.notify(ServerNotification::ThreadNameUpdated(
-                ThreadNameUpdatedNotification {
-                    thread_id: params.thread_id,
-                    thread_name: Some(params.name),
-                },
-            ));
+            set_thread_name(bridge, conn, request_id, params.thread_id, params.name);
         }
         ClientRequest::ThreadSettingsUpdate { request_id, params } => {
             let settings = TurnSettings {
@@ -657,6 +648,7 @@ fn delete_thread(bridge: &mut Bridge, conn: ConnectionId, id: RequestId, thread_
         threads::connection_for(bridge, thread),
     ) else {
         bridge.threads.remove(&thread_id);
+        threads::sync_exit_info(bridge, &thread_id);
         bridge.respond(conn, id, ThreadDeleteResponse {});
         return;
     };
@@ -665,11 +657,103 @@ fn delete_thread(bridge: &mut Bridge, conn: ConnectionId, id: RequestId, thread_
         Box::new(move |bridge: &mut Bridge| match result {
             Ok(()) => {
                 bridge.threads.remove(&thread_id);
+                threads::sync_exit_info(bridge, &thread_id);
                 bridge.respond(conn, id, ThreadDeleteResponse {});
             }
             Err(err) => bridge.respond_error(conn, id, INTERNAL_ERROR, err.message),
         })
     });
+}
+
+fn set_thread_name(
+    bridge: &mut Bridge,
+    conn: ConnectionId,
+    id: RequestId,
+    thread_id: String,
+    name: String,
+) {
+    let key = thread_id.clone();
+    history::locate(
+        bridge,
+        thread_id,
+        Box::new(move |bridge, located| {
+            if let Err(err) = located {
+                bridge.respond_error(
+                    conn,
+                    id,
+                    i64::from(acp_client::AcpError::RESOURCE_NOT_FOUND),
+                    err,
+                );
+                return;
+            }
+            let Some(thread) = bridge.threads.get(&key) else {
+                bridge.respond_error(
+                    conn,
+                    id,
+                    i64::from(acp_client::AcpError::RESOURCE_NOT_FOUND),
+                    format!("unknown thread {key}"),
+                );
+                return;
+            };
+            let agent = thread.agent.clone();
+            let Some(session_id) = thread.session_id.clone() else {
+                bridge.respond_error(conn, id, INVALID_REQUEST, "thread has no session");
+                return;
+            };
+            crate::agents::with_agent(
+                bridge,
+                &agent.clone(),
+                Box::new(move |bridge, connection| {
+                    let connection = match connection {
+                        Ok(connection) => connection,
+                        Err(err) => {
+                            bridge.respond_error(conn, id, INTERNAL_ERROR, err);
+                            return;
+                        }
+                    };
+                    if !connection.caps().set_session_title() {
+                        let agent_name = threads::agent_display_name(bridge, &agent, &connection);
+                        bridge.respond_error(
+                            conn,
+                            id,
+                            METHOD_NOT_FOUND,
+                            format!("{agent_name} does not support renaming sessions"),
+                        );
+                        return;
+                    }
+                    bridge.spawn(async move {
+                        let result = connection.set_session_title(session_id, name).await;
+                        Box::new(move |bridge: &mut Bridge| match result {
+                            Ok(response) => {
+                                let stored_title = response.title;
+                                if let Some(thread) = bridge.threads.get_mut(&key) {
+                                    thread.title = Some(stored_title.clone());
+                                    if thread.preview.is_empty() {
+                                        thread.preview.clone_from(&stored_title);
+                                    }
+                                }
+                                threads::sync_exit_info(bridge, &key);
+                                bridge.respond(conn, id, ThreadSetNameResponse {});
+                                bridge.notify(ServerNotification::ThreadNameUpdated(
+                                    ThreadNameUpdatedNotification {
+                                        thread_id: key,
+                                        thread_name: Some(stored_title),
+                                    },
+                                ));
+                            }
+                            Err(err) => bridge.respond_error_data(
+                                conn,
+                                id,
+                                i64::from(err.code),
+                                err.message,
+                                err.data,
+                            ),
+                        })
+                    });
+                }),
+            );
+        }),
+    );
 }
 
 fn logout(bridge: &mut Bridge, conn: ConnectionId, id: RequestId) {

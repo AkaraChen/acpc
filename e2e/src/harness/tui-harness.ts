@@ -125,6 +125,8 @@ export class TuiSession {
   private rawChunks: string[] = [];
   private cursorVisibleState = true;
   private escapeTail = "";
+  private windowTitle = "";
+  private windowTitles: string[] = [];
   private exited = false;
   private exitInfo: { exitCode: number; signal?: number } | null = null;
   private exitPromise: Promise<{ exitCode: number; signal?: number }>;
@@ -148,6 +150,10 @@ export class TuiSession {
         return true;
       }
       return false;
+    });
+    term.onTitleChange((title) => {
+      this.windowTitle = title;
+      this.windowTitles.push(title);
     });
 
     ptyProcess.onData((chunk: string) => {
@@ -211,6 +217,14 @@ export class TuiSession {
 
   getRawOutput(): string {
     return this.rawChunks.join("");
+  }
+
+  getWindowTitle(): string {
+    return this.windowTitle;
+  }
+
+  getWindowTitles(): string[] {
+    return [...this.windowTitles];
   }
 
   async flush(): Promise<void> {
@@ -368,6 +382,37 @@ export class TuiSession {
       (text) => (typeof pattern === "string" ? text.includes(pattern) : pattern.test(text)),
       timeoutMs,
       `TUI text ${String(pattern)}`,
+    );
+  }
+
+  async waitForWindowTitle(
+    matcher: string | RegExp | ((title: string) => boolean),
+    timeoutMs = 15_000,
+  ): Promise<string> {
+    const matches = (title: string): boolean => {
+      if (typeof matcher === "string") return title.includes(matcher);
+      if (matcher instanceof RegExp) return matcher.test(title);
+      return matcher(title);
+    };
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await this.flush();
+      if (matches(this.windowTitle)) {
+        return this.windowTitle;
+      }
+      if (this.exited) {
+        throw new Error(
+          `PTY exited (code=${this.exitInfo?.exitCode}) before window title matched. Last=${JSON.stringify(this.windowTitle)}, history=${JSON.stringify(this.windowTitles)}`,
+        );
+      }
+      await sleep(50);
+    }
+    await this.flush();
+    if (matches(this.windowTitle)) {
+      return this.windowTitle;
+    }
+    throw new Error(
+      `Timed out waiting for window title after ${timeoutMs}ms. Last=${JSON.stringify(this.windowTitle)}, history=${JSON.stringify(this.windowTitles)}`,
     );
   }
 

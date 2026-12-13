@@ -90,6 +90,7 @@ const scenarioTitles = [
   { id: "S6", key: "剧本 6", name: "会话生命周期、恢复与设置持久化" },
   { id: "S7", key: "剧本 7", name: "流式打断、并发输入排队与故障注入" },
   { id: "S8", key: "剧本 8", name: "CLI 子命令矩阵与登录鉴权" },
+  { id: "S9", key: "剧本 9", name: "ACP 会话标题协议、TUI /rename 与全界面标题展示" },
 ];
 
 const evidenceRowsHtml = evidence

@@ -161,19 +161,43 @@ describe("剧本 6：会话生命周期、恢复与设置持久化", () => {
         });
         await client.waitForNotification("turn/completed", (p) => p.threadId === mainThreadId, 30_000, m1);
 
-        // Rename & Unsubscribe
-        const renameMark = client.mark();
-        await client.request("thread/name/set", {
-          threadId: mainThreadId,
-          name: `S6_RENAMED_${agent}`,
-        });
-        const nameNote = await client.waitForNotification(
-          "thread/name/updated",
-          (p) => p.threadId === mainThreadId,
-          10_000,
-          renameMark,
+        // Rename (gated on agent sessionCapabilities.title) & Unsubscribe
+        const auditBeforeRename = sandbox.readAcpAudit(agent);
+        const initForTitle = auditBeforeRename.find(
+          (e) => e.dir === "agent->acpc" && (e.msg.result as { agentCapabilities?: unknown } | undefined)?.agentCapabilities,
         );
-        expect(nameNote.params.threadName).toBe(`S6_RENAMED_${agent}`);
+        const supportsTitle = Boolean(
+          (initForTitle?.msg.result as { agentCapabilities?: { sessionCapabilities?: { title?: unknown } } } | undefined)
+            ?.agentCapabilities?.sessionCapabilities?.title,
+        );
+        if (supportsTitle) {
+          const renameMark = client.mark();
+          await client.request("thread/name/set", {
+            threadId: mainThreadId,
+            name: `S6_RENAMED_${agent}`,
+          });
+          const nameNote = await client.waitForNotification(
+            "thread/name/updated",
+            (p) => p.threadId === mainThreadId && p.threadName === `S6_RENAMED_${agent}`,
+            10_000,
+            renameMark,
+          );
+          expect(nameNote.params.threadName).toBe(`S6_RENAMED_${agent}`);
+        } else {
+          const renameErr = await client.expectError(
+            "thread/name/set",
+            {
+              threadId: mainThreadId,
+              name: `S6_RENAMED_${agent}`,
+            },
+            -32601,
+          );
+          expect(renameErr.message).toContain("does not support renaming sessions");
+          const hasSetTitleCall = sandbox
+            .readAcpAudit(agent)
+            .some((e) => e.dir === "acpc->agent" && e.msg.method === "session/set_title");
+          expect(hasSetTitleCall).toBe(false);
+        }
 
         // Second session in extraWorkspaceDir to verify cwd filter on thread/list
         const startOther = await client.request<{ thread: { id: string } }>("thread/start", {

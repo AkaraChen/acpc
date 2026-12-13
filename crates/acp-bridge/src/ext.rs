@@ -30,6 +30,9 @@ pub(crate) fn commands_updated(thread: &ThreadState, emit: &mut Emit) {
             commands: thread
                 .commands
                 .iter()
+                // When the agent supports native `session/set_title`, hide its
+                // `/rename` prompt command so TUI `/rename` uses zero-token ACP.
+                .filter(|command| !(thread.can_set_title && command.name == "rename"))
                 .map(|command| AcpcAvailableCommand {
                     name: command.name.clone(),
                     description: command.description.clone(),

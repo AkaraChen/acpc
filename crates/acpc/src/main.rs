@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use acp_bridge::BridgeOptions;
 use acp_bridge::BridgeTransport;
 use acp_bridge::ConnectedAgent;
+use acp_bridge::SessionExitInfo;
 use acp_client::ClientOptions;
 use anyhow::Context;
 use clap::Parser;
@@ -224,7 +225,7 @@ async fn run(cli: Cli, config: Config, home: Home, env_restore: EnvRestore) -> a
         profile.command.cwd = Some(cwd.clone());
     }
     let interactive = !matches!(cli.command, Some(Command::AppServer));
-    let resumable = std::sync::Arc::default();
+    let exit_sessions = std::sync::Arc::default();
     let options = BridgeOptions {
         agents,
         default_agent: agent.clone(),
@@ -233,7 +234,7 @@ async fn run(cli: Cli, config: Config, home: Home, env_restore: EnvRestore) -> a
         client: client_options(interactive),
         mcp_servers: config.mcp_servers(),
         user_agent: format!("acpc/{} (acpc {ACPC_VERSION})", env!("CARGO_PKG_VERSION")),
-        resumable: std::sync::Arc::clone(&resumable),
+        exit_sessions: std::sync::Arc::clone(&exit_sessions),
         yolo: cli.yolo || config.yolo,
     };
     let shutdown = CancellationToken::new();
@@ -301,25 +302,61 @@ async fn run(cli: Cli, config: Config, home: Home, env_restore: EnvRestore) -> a
         }
         ExitReason::UserRequested | ExitReason::TurnInterrupted => 0,
     };
-    // Only a session its agent can list and reopen can be resumed.
-    // Name its agent too, or the session would reopen under the default one.
-    let resumable = exit.thread_id.and_then(|thread_id| {
-        let thread_id = thread_id.to_string();
-        let agent = resumable.lock().ok()?.get(&thread_id)?.clone();
-        Some((agent, thread_id))
-    });
-    if let Some((agent, thread_id)) = resumable {
-        let color = std::io::stdout().is_terminal();
-        let command = format!("acpc resume -a {agent} {thread_id}");
-        let command = if color {
-            format!("\u{1b}[36m{command}\u{1b}[39m")
-        } else {
-            command
-        };
-        println!("To continue this session, run: {command}");
+    if matches!(
+        exit.exit_reason,
+        ExitReason::UserRequested | ExitReason::TurnInterrupted
+    ) {
+        let exit_info = exit.thread_id.and_then(|thread_id| {
+            let thread_id = thread_id.to_string();
+            let info = exit_sessions.lock().ok()?.get(&thread_id)?.clone();
+            Some((thread_id, info))
+        });
+        if let Some((thread_id, info)) = exit_info {
+            let color = std::io::stdout().is_terminal();
+            for line in format_exit_lines(&info, &thread_id, color) {
+                println!("{line}");
+            }
+        }
     }
     std::io::stdout().flush()?;
     Ok(code)
+}
+
+fn sanitize_exit_title(raw: &str) -> Option<String> {
+    // Strip control characters so untrusted agent titles cannot emit terminal escapes on exit.
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn format_exit_lines(info: &SessionExitInfo, thread_id: &str, color: bool) -> Vec<String> {
+    let title = info.title.as_deref().and_then(sanitize_exit_title);
+    let mut lines = Vec::new();
+    if let Some(title) = &title {
+        lines.push(format!("Session: {title}"));
+    }
+    if info.resumable {
+        let resume_cmd = format!("acpc resume -a {} {thread_id}", info.agent);
+        let colored_cmd = if color {
+            format!("\u{1b}[36m{resume_cmd}\u{1b}[39m")
+        } else {
+            resume_cmd
+        };
+        lines.push(format!("To continue this session, run: {colored_cmd}"));
+        if let Some(title) = &title {
+            let picker_cmd = format!("acpc resume -a {}", info.agent);
+            let colored_picker = if color {
+                format!("\u{1b}[36m{picker_cmd}\u{1b}[39m")
+            } else {
+                picker_cmd
+            };
+            lines.push(format!("Or run {colored_picker} and select \"{title}\"."));
+        }
+    }
+    lines
 }
 
 /// Start the selected agent and its first session before the TUI takes
@@ -356,4 +393,70 @@ async fn connect_initial_agent(
             .session
             .map(|session| (options.default_cwd.clone(), session)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_exit_title_collapses_whitespace_and_control_chars() {
+        assert_eq!(sanitize_exit_title("   \n\t\r  "), None);
+        assert_eq!(
+            sanitize_exit_title("  Fix\u{001b}\tauth\n bug  "),
+            Some("Fix auth bug".to_string())
+        );
+    }
+
+    #[test]
+    fn format_exit_lines_handles_resumable_and_title_matrix() {
+        let with_title_resumable = SessionExitInfo {
+            agent: "claude".to_string(),
+            resumable: true,
+            title: Some("  Session   Title\n".to_string()),
+        };
+        assert_eq!(
+            format_exit_lines(&with_title_resumable, "thr-1", false),
+            vec![
+                "Session: Session Title",
+                "To continue this session, run: acpc resume -a claude thr-1",
+                "Or run acpc resume -a claude and select \"Session Title\".",
+            ]
+        );
+        assert_eq!(
+            format_exit_lines(&with_title_resumable, "thr-1", true),
+            vec![
+                "Session: Session Title",
+                "To continue this session, run: \u{1b}[36macpc resume -a claude thr-1\u{1b}[39m",
+                "Or run \u{1b}[36macpc resume -a claude\u{1b}[39m and select \"Session Title\".",
+            ]
+        );
+
+        let without_title_resumable = SessionExitInfo {
+            agent: "codex".to_string(),
+            resumable: true,
+            title: Some("   ".to_string()),
+        };
+        assert_eq!(
+            format_exit_lines(&without_title_resumable, "thr-2", false),
+            vec!["To continue this session, run: acpc resume -a codex thr-2"]
+        );
+
+        let with_title_unresumable = SessionExitInfo {
+            agent: "claude".to_string(),
+            resumable: false,
+            title: Some("Ephemeral Title".to_string()),
+        };
+        assert_eq!(
+            format_exit_lines(&with_title_unresumable, "thr-3", false),
+            vec!["Session: Ephemeral Title"]
+        );
+
+        let without_title_unresumable = SessionExitInfo {
+            agent: "codex".to_string(),
+            resumable: false,
+            title: None,
+        };
+        assert!(format_exit_lines(&without_title_unresumable, "thr-4", false).is_empty());
+    }
 }

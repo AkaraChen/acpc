@@ -11,7 +11,7 @@ commands replace same-named built-ins except the session lifecycle ones.
 Built-ins that depend on Codex's own runtime, account or services are
 hidden in acpc mode.
 ---
- codex-rs/tui/src/acpc.rs                      | 80 ++++++++++++++++++-
+ codex-rs/tui/src/acpc.rs                      | 81 ++++++++++++++++++-
  codex-rs/tui/src/bottom_pane/chat_composer.rs | 11 +++
  .../bottom_pane/chat_composer/slash_input.rs  | 41 +++++++++-
  codex-rs/tui/src/bottom_pane/command_popup.rs | 59 +++++++++++++-
@@ -19,10 +19,10 @@ hidden in acpc mode.
  codex-rs/tui/src/chatwidget/acpc.rs           |  2 +
  codex-rs/tui/src/chatwidget/slash_dispatch.rs | 20 ++++-
  codex-rs/tui/src/slash_command.rs             |  3 +
- 8 files changed, 214 insertions(+), 8 deletions(-)
+ 8 files changed, 215 insertions(+), 8 deletions(-)
 
 diff --git a/codex-rs/tui/src/acpc.rs b/codex-rs/tui/src/acpc.rs
-index a31eee4..f919f8d 100644
+index a31eee4..21e4ee7 100644
 --- a/codex-rs/tui/src/acpc.rs
 +++ b/codex-rs/tui/src/acpc.rs
 @@ -24,10 +24,23 @@ thread_local! {
@@ -50,7 +50,7 @@ index a31eee4..f919f8d 100644
  }
  
  #[cfg(test)]
-@@ -44,3 +57,68 @@ pub(crate) struct AcpcChatState {
+@@ -44,3 +57,69 @@ pub(crate) struct AcpcChatState {
      pub(crate) options: Vec<codex_app_server_protocol::AcpcSessionConfigOption>,
      pub(crate) modes: Option<codex_app_server_protocol::AcpcSessionModes>,
  }
@@ -85,6 +85,7 @@ index a31eee4..f919f8d 100644
 +            | SlashCommand::Vim
 +            | SlashCommand::New
 +            | SlashCommand::Resume
++            | SlashCommand::Rename
 +            | SlashCommand::Copy
 +            | SlashCommand::Export
 +            | SlashCommand::Raw

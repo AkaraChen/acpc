@@ -14,7 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-agent-client-protocol = { version = "=5.0.0", features = ["stdio"] }
+agent-client-protocol = { version = "=5.0.0", features = ["stdio", "unstable_session_set_title"] }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

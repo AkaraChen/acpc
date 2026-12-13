@@ -92,6 +92,14 @@ impl AgentCaps {
             .is_some()
     }
 
+    pub fn set_session_title(&self) -> bool {
+        self.init
+            .agent_capabilities
+            .session_capabilities
+            .title
+            .is_some()
+    }
+
     pub fn additional_directories(&self) -> bool {
         self.init
             .agent_capabilities

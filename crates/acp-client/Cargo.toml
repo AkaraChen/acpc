@@ -10,7 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-agent-client-protocol = "=5.0.0"
+agent-client-protocol = { version = "=5.0.0", features = ["unstable_session_set_title"] }
 anyhow = { workspace = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 serde = { workspace = true, features = ["derive"] }

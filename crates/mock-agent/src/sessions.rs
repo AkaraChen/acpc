@@ -311,6 +311,38 @@ impl MockAgent {
         cx.send_notification(acp::SessionNotification::new(request.session_id, update))
     }
 
+    pub fn set_session_title(
+        &self,
+        request: acp::SetSessionTitleRequest,
+        responder: Responder<acp::SetSessionTitleResponse>,
+    ) -> Result<(), Error> {
+        if !self.scenario.capabilities.title {
+            return responder.respond_with_error(Error::method_not_found());
+        }
+        if let Err(err) = self.require_auth() {
+            return responder.respond_with_error(err);
+        }
+        let normalized = request
+            .title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.is_empty() {
+            return responder.respond_with_error(invalid_params("title must not be empty"));
+        }
+        {
+            let mut inner = self.lock();
+            let Some(session) = inner.sessions.get_mut(&*request.session_id.0) else {
+                return responder
+                    .respond_with_error(acp::Error::session_not_found(request.session_id).into());
+            };
+            session.record.title = Some(normalized.clone());
+            session.persist = true;
+        }
+        self.persist(&request.session_id.0);
+        responder.respond(acp::SetSessionTitleResponse::new(normalized))
+    }
+
     pub fn cancel(&self, notification: &acp::CancelNotification) {
         let inner = self.lock();
         match inner

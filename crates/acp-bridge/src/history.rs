@@ -11,9 +11,11 @@ use acp_client::AgentConnection;
 use acp_client::LoadId;
 use acp_client::schema as acp;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadListCwdFilter;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadListResponse;
+use codex_app_server_protocol::ThreadNameUpdatedNotification;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadSourceKind;
 use codex_app_server_protocol::TurnStatus;
@@ -41,12 +43,14 @@ fn register_listed(
     bridge: &mut Bridge,
     agent: &str,
     agent_name: &str,
+    can_set_title: bool,
     info: &acp::SessionInfo,
 ) -> Option<String> {
     let session_id = info.session_id.to_string();
     let id = thread_id_for(agent, &session_id);
     let updated_at = parse_time(info.updated_at.as_deref());
     if let Some(thread) = bridge.threads.get_mut(&id) {
+        thread.can_set_title = can_set_title;
         if let Some(title) = &info.title {
             thread.title = Some(title.clone());
         }
@@ -59,6 +63,7 @@ fn register_listed(
     let cwd = records::absolute(&info.cwd)?;
     let mut state = ThreadState::new(id.clone(), agent.to_string(), agent_name.to_string(), cwd);
     state.session_id = Some(info.session_id.clone());
+    state.can_set_title = can_set_title;
     state.title = info.title.clone();
     state.preview = info.title.clone().unwrap_or_default();
     // 0 means unknown: acpc's TUI shows "-" for it instead of "now".
@@ -160,14 +165,15 @@ pub(crate) fn list(
                     Ok(response) => {
                         let agent_name =
                             crate::threads::agent_display_name(bridge, &agent, &connection);
+                        let can_set_title = connection.caps().set_session_title();
                         let mut data = Vec::new();
                         for info in &response.sessions {
                             let Some(thread_id) =
-                                register_listed(bridge, &agent, &agent_name, info)
+                                register_listed(bridge, &agent, &agent_name, can_set_title, info)
                             else {
                                 continue;
                             };
-                            crate::threads::note_resumable(bridge, &thread_id, &agent, &connection);
+                            crate::threads::sync_exit_info(bridge, &thread_id);
                             if let Some(thread) = bridge.threads.get(&thread_id) {
                                 let in_cwds = cwds.as_ref().is_none_or(|cwds| {
                                     let cwd = thread.cwd.as_path().display().to_string();
@@ -239,7 +245,7 @@ type Located = Box<dyn FnOnce(&mut Bridge, Result<(), String>) + Send>;
 /// Make sure `thread_id` is registered, searching the agents' session lists
 /// for ids from an earlier run (ids are UUIDv5(agent, session id), so a
 /// match also names the agent). The current agent is searched first.
-fn locate(bridge: &mut Bridge, thread_id: String, then: Located) {
+pub(crate) fn locate(bridge: &mut Bridge, thread_id: String, then: Located) {
     if bridge.threads.get(&thread_id).is_some() {
         then(bridge, Ok(()));
         return;
@@ -281,12 +287,15 @@ fn search(
                 Err(err) => return search(bridge, thread_id, slugs, error.or(Some(err)), then),
             };
             bridge.spawn(async move {
-                let found = find_session(&connection, &agent, &thread_id).await;
+                let found = find_session(&connection, &agent, &thread_id, None).await;
                 move |bridge: &mut Bridge| match found {
                     Ok(Some(info)) => {
                         let name = crate::threads::agent_display_name(bridge, &agent, &connection);
-                        if let Some(thread_id) = register_listed(bridge, &agent, &name, &info) {
-                            crate::threads::note_resumable(bridge, &thread_id, &agent, &connection);
+                        let can_set_title = connection.caps().set_session_title();
+                        if let Some(thread_id) =
+                            register_listed(bridge, &agent, &name, can_set_title, &info)
+                        {
+                            crate::threads::sync_exit_info(bridge, &thread_id);
                         }
                         then(bridge, Ok(()));
                     }
@@ -320,6 +329,46 @@ pub(crate) fn read(
         Box::new(
             move |bridge, located| match (located, bridge.threads.get(&key)) {
                 (Ok(()), Some(thread)) => {
+                    if thread.title.is_none()
+                        && !thread.loaded
+                        && thread.turns.is_empty()
+                        && let Some(connection) = bridge.agents.connection(&thread.agent)
+                        && connection.caps().list_sessions()
+                    {
+                        let agent = thread.agent.clone();
+                        let cwd = thread.cwd.as_path().to_path_buf();
+                        let key_clone = key.clone();
+                        bridge.spawn(async move {
+                            let found =
+                                find_session(&connection, &agent, &key_clone, Some(cwd)).await;
+                            Box::new(move |bridge: &mut Bridge| {
+                                if let Ok(Some(info)) = found
+                                    && let Some(thread) = bridge.threads.get_mut(&key_clone)
+                                {
+                                    apply_session_info_metadata(thread, &info);
+                                }
+                                crate::threads::sync_exit_info(bridge, &key_clone);
+                                let Some(thread) = bridge.threads.get(&key_clone) else {
+                                    bridge.respond_error(
+                                        conn,
+                                        id,
+                                        INVALID_REQUEST,
+                                        format!("unknown thread {key_clone}"),
+                                    );
+                                    return;
+                                };
+                                bridge.respond(
+                                    conn,
+                                    id,
+                                    ThreadReadResponse {
+                                        thread: records::thread(thread, include_turns),
+                                        read_state: None,
+                                    },
+                                );
+                            })
+                        });
+                        return;
+                    }
                     let response = ThreadReadResponse {
                         thread: records::thread(thread, include_turns),
                         read_state: None,
@@ -377,6 +426,7 @@ pub(crate) fn resume(bridge: &mut Bridge, conn: ConnectionId, id: RequestId, thr
 
 /// Answer a resume of a thread that is already open.
 fn respond_loaded(bridge: &Bridge, conn: ConnectionId, id: RequestId, thread_id: &str) {
+    crate::threads::sync_exit_info(bridge, thread_id);
     let Some(thread) = bridge.threads.get(thread_id) else {
         return;
     };
@@ -394,10 +444,28 @@ async fn find_session(
     connection: &AgentConnection,
     agent: &str,
     thread_id: &str,
+    cwd_hint: Option<std::path::PathBuf>,
+) -> Result<Option<acp::SessionInfo>, acp_client::AcpError> {
+    if let Some(cwd) = cwd_hint
+        && let Some(info) = find_session_with_cwd(connection, agent, thread_id, Some(cwd)).await?
+    {
+        return Ok(Some(info));
+    }
+    find_session_with_cwd(connection, agent, thread_id, None).await
+}
+
+async fn find_session_with_cwd(
+    connection: &AgentConnection,
+    agent: &str,
+    thread_id: &str,
+    cwd: Option<std::path::PathBuf>,
 ) -> Result<Option<acp::SessionInfo>, acp_client::AcpError> {
     let mut cursor: Option<String> = None;
     for _ in 0..50 {
         let mut request = acp::ListSessionsRequest::new();
+        if let Some(cwd) = &cwd {
+            request = request.cwd(cwd.clone());
+        }
         if let Some(cursor) = cursor.take() {
             request = request.cursor(cursor);
         }
@@ -467,6 +535,7 @@ fn attach(
             let cwd = thread.cwd.as_path().to_path_buf();
             let mcp = connection.caps().filter_mcp_servers(mcp_servers);
             thread.image_input = connection.caps().prompt_image();
+            thread.can_set_title = connection.caps().set_session_title();
             if connection.caps().load_session() {
                 thread.turns.clear();
                 thread.replay = Some(Replay {
@@ -537,11 +606,7 @@ fn resume_without_history(
                 Ok(response) => {
                     thread.loaded = true;
                     thread.apply_session_setup(response.config_options, response.modes);
-                    let reply = records::thread_resume_response(thread, bridge.options.yolo);
-                    bridge.respond(conn, id, reply);
-                    if let Some(thread) = bridge.threads.get(&thread_id) {
-                        crate::ext::thread_state(bridge, thread);
-                    }
+                    finish_resume_with_title_backfill(bridge, conn, id, thread_id);
                 }
                 Err(err) => bridge.respond_error(conn, id, INTERNAL_ERROR, err.message),
             }
@@ -634,21 +699,112 @@ pub(crate) fn on_load_finished(
                 thread.preview = first_user_text(thread).unwrap_or_default();
             }
             thread.apply_session_setup(response.config_options, response.modes);
-            let reply = records::thread_resume_response(thread, bridge.options.yolo);
             let thread_id = thread.id.clone();
             let lineage = thread
                 .forked_from
                 .clone()
                 .map(|parent| (parent, thread.cwd.clone()));
-            bridge.respond(conn, id, reply);
             if let Some((parent, cwd)) = lineage {
                 register_parent(bridge, &parent, cwd);
             }
-            if let Some(thread) = bridge.threads.get(&thread_id) {
-                crate::ext::thread_state(bridge, thread);
-            }
+            finish_resume_with_title_backfill(bridge, conn, id, thread_id);
         }
         Err(err) => bridge.respond_error(conn, id, INTERNAL_ERROR, err.message),
+    }
+}
+
+fn apply_session_info_metadata(thread: &mut ThreadState, info: &acp::SessionInfo) {
+    if let Some(title) = info.title.as_ref().filter(|title| !title.trim().is_empty()) {
+        thread.title = Some(title.clone());
+        if thread.preview.is_empty() {
+            thread.preview = title.clone();
+        }
+    }
+    if thread.updated_at == 0
+        && let Some(updated_at) = parse_time(info.updated_at.as_deref())
+    {
+        thread.updated_at = updated_at;
+        if thread.created_at == 0 {
+            thread.created_at = updated_at;
+        }
+    }
+}
+
+fn finish_resume_with_title_backfill(
+    bridge: &mut Bridge,
+    conn: ConnectionId,
+    id: RequestId,
+    thread_id: String,
+) {
+    let Some(thread) = bridge.threads.get(&thread_id) else {
+        bridge.respond_error(
+            conn,
+            id,
+            INVALID_REQUEST,
+            format!("unknown thread {thread_id}"),
+        );
+        return;
+    };
+    let needs_title = thread
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let agent = thread.agent.clone();
+    let cwd = thread.cwd.as_path().to_path_buf();
+    if needs_title
+        && let Some(connection) = bridge.agents.connection(&agent)
+        && connection.caps().list_sessions()
+    {
+        bridge.spawn(async move {
+            let found = find_session(&connection, &agent, &thread_id, Some(cwd)).await;
+            Box::new(move |bridge: &mut Bridge| {
+                if let Ok(Some(info)) = found
+                    && let Some(thread) = bridge.threads.get_mut(&thread_id)
+                {
+                    apply_session_info_metadata(thread, &info);
+                }
+                emit_resume_finished(bridge, conn, id, &thread_id, true);
+            })
+        });
+        return;
+    }
+    emit_resume_finished(bridge, conn, id, &thread_id, false);
+}
+
+fn emit_resume_finished(
+    bridge: &mut Bridge,
+    conn: ConnectionId,
+    id: RequestId,
+    thread_id: &str,
+    notify_title: bool,
+) {
+    crate::threads::sync_exit_info(bridge, thread_id);
+    let Some(thread) = bridge.threads.get(thread_id) else {
+        bridge.respond_error(
+            conn,
+            id,
+            INVALID_REQUEST,
+            format!("unknown thread {thread_id}"),
+        );
+        return;
+    };
+    let title_to_notify = notify_title.then(|| thread.title.clone()).flatten();
+    bridge.respond(
+        conn,
+        id,
+        records::thread_resume_response(thread, bridge.options.yolo),
+    );
+    if let Some(thread_name) = title_to_notify {
+        bridge.notify(ServerNotification::ThreadNameUpdated(
+            ThreadNameUpdatedNotification {
+                thread_id: thread_id.to_string(),
+                thread_name: Some(thread_name),
+            },
+        ));
+    }
+    if let Some(thread) = bridge.threads.get(thread_id) {
+        crate::ext::thread_state(bridge, thread);
     }
 }
 

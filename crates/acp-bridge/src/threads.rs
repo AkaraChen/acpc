@@ -78,6 +78,7 @@ pub(crate) struct ThreadState {
     pub(crate) replay: Option<Replay>,
     pub(crate) usage: Option<(u64, u64)>,
     pub(crate) image_input: bool,
+    pub(crate) can_set_title: bool,
     pub(crate) agent_name: String,
     /// Sent with the first prompt, then cleared.
     pub(crate) handoff: Option<crate::handoff::Handoff>,
@@ -106,6 +107,7 @@ impl ThreadState {
             replay: None,
             usage: None,
             image_input: false,
+            can_set_title: false,
             agent_name,
             handoff: None,
             forked_from: None,
@@ -285,18 +287,24 @@ fn on_session_update(bridge: &mut Bridge, agent: &str, notification: acp::Sessio
             return;
         }
         acp::SessionUpdate::SessionInfoUpdate(update) => {
-            match &update.title {
-                acp_client::MaybeUndefined::Value(title) => thread.title = Some(title.clone()),
-                acp_client::MaybeUndefined::Null => thread.title = None,
+            let next_title = match &update.title {
+                acp_client::MaybeUndefined::Value(title) => Some(title.clone()),
+                acp_client::MaybeUndefined::Null => None,
                 acp_client::MaybeUndefined::Undefined => return,
+            };
+            if thread.title == next_title {
+                sync_exit_info(bridge, &thread_id);
+                return;
             }
+            thread.title = next_title;
             emit.push(ServerNotification::ThreadNameUpdated(
                 ThreadNameUpdatedNotification {
-                    thread_id,
+                    thread_id: thread_id.clone(),
                     thread_name: thread.title.clone(),
                 },
             ));
             emit_all(bridge, emit);
+            sync_exit_info(bridge, &thread_id);
             return;
         }
         acp::SessionUpdate::UsageUpdate(update) => {
@@ -529,6 +537,7 @@ fn adopt_new_session_now(
     state.session_id = Some(response.session_id);
     state.loaded = true;
     state.image_input = connection.caps().prompt_image();
+    state.can_set_title = connection.caps().set_session_title();
     state.apply_session_setup(response.config_options, response.modes);
     // A fork shows the source's turns; the agent gets them as a transcript
     // with the first prompt.
@@ -547,7 +556,7 @@ fn adopt_new_session_now(
         records::thread_start_response(&state, bridge.options.yolo).into()
     };
     bridge.threads.insert(state);
-    note_resumable(bridge, &thread_id, agent, connection);
+    sync_exit_info(bridge, &thread_id);
     for update in bridge.threads.take_orphans(&thread_id) {
         on_session_update(bridge, agent, update);
     }
@@ -560,23 +569,40 @@ fn adopt_new_session_now(
     }
 }
 
-/// Remember `thread_id` (and its agent) for the `acpc resume` hint if its
-/// agent can list and reopen sessions.
-pub(crate) fn note_resumable(
-    bridge: &Bridge,
-    thread_id: &str,
-    agent: &str,
-    connection: &AgentConnection,
-) {
-    let caps = connection.caps();
-    if caps.list_sessions() && (caps.load_session() || caps.resume_session()) {
-        bridge
-            .options
-            .resumable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(thread_id.to_string(), agent.to_string());
-    }
+/// Record or refresh `thread_id`'s exit summary metadata (`agent`, `resumable`,
+/// and `title`) for the `acpc` CLI exit hint.
+pub(crate) fn sync_exit_info(bridge: &Bridge, thread_id: &str) {
+    let mut map = bridge
+        .options
+        .exit_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(thread) = bridge.threads.get(thread_id) else {
+        map.remove(thread_id);
+        return;
+    };
+    let resumable = bridge
+        .agents
+        .connection(&thread.agent)
+        .map(|connection| {
+            let caps = connection.caps();
+            caps.list_sessions() && (caps.load_session() || caps.resume_session())
+        })
+        .unwrap_or_else(|| map.get(thread_id).is_some_and(|info| info.resumable));
+    let title = thread
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string);
+    map.insert(
+        thread_id.to_string(),
+        crate::server::SessionExitInfo {
+            agent: thread.agent.clone(),
+            resumable,
+            title,
+        },
+    );
 }
 
 pub(crate) fn agent_display_name(

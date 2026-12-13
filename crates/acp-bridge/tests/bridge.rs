@@ -990,9 +990,17 @@ async fn only_threads_their_agent_can_reopen_are_resumable() {
     .await;
     let listed = harness.start_thread().await;
     let unlisted = harness.start_thread_on("nolist").await;
-    let resumable = harness.resumable.lock().expect("resumable").clone();
-    assert_eq!(resumable.get(&listed).map(String::as_str), Some("mock"));
-    assert!(!resumable.contains_key(&unlisted));
+    let exit_sessions = harness.exit_sessions.lock().expect("exit_sessions").clone();
+    assert!(
+        exit_sessions
+            .get(&listed)
+            .is_some_and(|info| info.resumable && info.agent == "mock")
+    );
+    assert!(
+        exit_sessions
+            .get(&unlisted)
+            .is_some_and(|info| !info.resumable && info.agent == "nolist")
+    );
 }
 
 #[tokio::test]
@@ -1390,4 +1398,384 @@ async fn shell_command_warns_and_completes_noop_turn_when_idle() {
             .map(Vec::len),
         Some(0)
     );
+}
+
+#[tokio::test]
+async fn thread_set_name_calls_acp_and_echoes_normalized_title() {
+    let mut harness = Harness::start(HarnessConfig::default()).await;
+    let thread_id = harness.start_thread().await;
+
+    let response = harness
+        .request(
+            "thread/name/set",
+            json!({
+                "threadId": thread_id,
+                "name": "  Normalized   Session\nTitle  "
+            }),
+        )
+        .await
+        .expect("thread/name/set");
+    assert_eq!(response, json!({}));
+
+    let updated = harness.next("thread/name/updated").await;
+    assert_eq!(updated["params"]["threadId"], thread_id);
+    assert_eq!(updated["params"]["threadName"], "Normalized Session Title");
+
+    let exit_info = harness
+        .exit_sessions
+        .lock()
+        .expect("exit_sessions")
+        .get(&thread_id)
+        .cloned()
+        .expect("exit info present");
+    assert_eq!(exit_info.agent, "mock");
+    assert!(exit_info.resumable);
+    assert_eq!(exit_info.title.as_deref(), Some("Normalized Session Title"));
+
+    let listed = harness
+        .request("thread/list", json!({}))
+        .await
+        .expect("thread/list");
+    let found = listed["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|t| t["id"] == thread_id)
+        .expect("thread in list");
+    assert_eq!(found["name"], "Normalized Session Title");
+}
+
+#[tokio::test]
+async fn thread_set_name_works_on_unloaded_historical_sessions() {
+    // 1) Rename an unloaded historical session discovered via thread/list.
+    let mut harness = Harness::start(HarnessConfig {
+        scenario: Some(scenario_with_history()),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let list = harness
+        .request("thread/list", json!({}))
+        .await
+        .expect("thread/list");
+    let hist_id = list["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|t| t["name"] == "Earlier work")
+        .and_then(|t| t["id"].as_str())
+        .expect("old-1 thread")
+        .to_string();
+
+    let res = harness
+        .request(
+            "thread/name/set",
+            json!({ "threadId": hist_id, "name": "  Renamed   After   List  " }),
+        )
+        .await
+        .expect("rename unloaded after list");
+    assert_eq!(res, json!({}));
+
+    let updated = harness.next("thread/name/updated").await;
+    assert_eq!(updated["params"]["threadId"], hist_id);
+    assert_eq!(updated["params"]["threadName"], "Renamed After List");
+
+    let read = harness
+        .request("thread/read", json!({ "threadId": hist_id }))
+        .await
+        .expect("thread/read");
+    assert_eq!(read["thread"]["status"]["type"], "notLoaded");
+    assert_eq!(read["thread"]["name"], "Renamed After List");
+
+    let list_after = harness
+        .request("thread/list", json!({}))
+        .await
+        .expect("thread/list after");
+    assert_eq!(list_after["data"][0]["name"], "Renamed After List");
+
+    // 2) On a fresh Harness BEFORE calling thread/list, direct thread/name/set locates via history::locate.
+    let mut fresh = Harness::start(HarnessConfig {
+        scenario: Some(scenario_with_history()),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let direct_res = fresh
+        .request(
+            "thread/name/set",
+            json!({ "threadId": hist_id, "name": "  Direct   Historical   Rename  " }),
+        )
+        .await
+        .expect("rename unloaded before list");
+    assert_eq!(direct_res, json!({}));
+    let direct_updated = fresh.next("thread/name/updated").await;
+    assert_eq!(direct_updated["params"]["threadId"], hist_id);
+    assert_eq!(
+        direct_updated["params"]["threadName"],
+        "Direct Historical Rename"
+    );
+    let fresh_list = fresh
+        .request("thread/list", json!({}))
+        .await
+        .expect("fresh thread/list");
+    assert_eq!(fresh_list["data"][0]["name"], "Direct Historical Rename");
+}
+
+#[tokio::test]
+async fn thread_set_name_is_gated_on_session_title_capability() {
+    let mut harness = Harness::start(HarnessConfig {
+        agents: vec![("notitle".to_string(), "No Title Agent".to_string())],
+        scenario: Some(json!({
+            "agent_info": { "name": "notitle", "title": "No Title Agent" },
+            "capabilities": { "title": false }
+        })),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let thread_id = harness.start_thread_on("notitle").await;
+
+    let err = harness
+        .request(
+            "thread/name/set",
+            json!({ "threadId": thread_id, "name": "Should Fail" }),
+        )
+        .await
+        .expect_err("capability gated");
+    assert_eq!(err["code"], -32601);
+    assert_eq!(
+        err["message"],
+        "No Title Agent does not support renaming sessions"
+    );
+
+    let exit_info = harness
+        .exit_sessions
+        .lock()
+        .expect("exit_sessions")
+        .get(&thread_id)
+        .cloned()
+        .expect("exit info");
+    assert_eq!(exit_info.title, None);
+}
+
+#[tokio::test]
+async fn thread_set_name_forwards_agent_validation_and_not_found_errors() {
+    let mut harness = Harness::start(HarnessConfig::default()).await;
+    let thread_id = harness.start_thread().await;
+
+    harness
+        .request(
+            "thread/name/set",
+            json!({ "threadId": thread_id, "name": "Keep Me" }),
+        )
+        .await
+        .expect("initial valid rename");
+    let updated = harness.next("thread/name/updated").await;
+    assert_eq!(updated["params"]["threadName"], "Keep Me");
+
+    // Blank title triggers ACP -32602 from mock-agent without overwriting "Keep Me".
+    let invalid_err = harness
+        .request(
+            "thread/name/set",
+            json!({ "threadId": thread_id, "name": "   \t  " }),
+        )
+        .await
+        .expect_err("blank name error");
+    assert_eq!(invalid_err["code"], -32602);
+
+    let read = harness
+        .request("thread/read", json!({ "threadId": thread_id }))
+        .await
+        .expect("thread/read");
+    assert_eq!(read["thread"]["name"], "Keep Me");
+    let exit_info = harness
+        .exit_sessions
+        .lock()
+        .expect("exit_sessions")
+        .get(&thread_id)
+        .cloned()
+        .expect("exit info");
+    assert_eq!(exit_info.title.as_deref(), Some("Keep Me"));
+
+    // Unknown session triggers -32002 (ResourceNotFound).
+    let missing_err = harness
+        .request(
+            "thread/name/set",
+            json!({
+                "threadId": "00000000-0000-0000-0000-000000000000",
+                "name": "Missing"
+            }),
+        )
+        .await
+        .expect_err("unknown thread error");
+    assert_eq!(missing_err["code"], -32002);
+}
+
+#[tokio::test]
+async fn direct_resume_backfills_title_from_session_list_when_replay_omits_info_update() {
+    let scenario = json!({
+        "sessions": [
+            {
+                "session_id": "old-1",
+                "cwd": "/parent",
+                "title": "Earlier work",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "history": [
+                    {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "parent question"}},
+                    {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "parent answer"}}
+                ]
+            },
+            {
+                "session_id": "child-1",
+                "cwd": "/child",
+                "title": "Child session",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "history": [
+                    {"sessionUpdate": "user_message_chunk", "content": {"type": "resource", "resource": {"uri": "acpc://handoff/mock/old-1", "text": "prior context"}}},
+                    {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "child question"}},
+                    {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "child answer"}}
+                ]
+            }
+        ]
+    });
+
+    // Discover deterministic thread IDs using an initial harness, then drop it.
+    let mut discovery = Harness::start(HarnessConfig {
+        scenario: Some(scenario.clone()),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let listed = discovery
+        .request("thread/list", json!({}))
+        .await
+        .expect("discovery thread/list");
+    let old_id = listed["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|t| t["name"] == "Earlier work")
+        .and_then(|t| t["id"].as_str())
+        .expect("old-1 id")
+        .to_string();
+    drop(discovery);
+
+    // Part A: Fresh harness calls thread/resume directly without thread/list.
+    let mut direct = Harness::start(HarnessConfig {
+        scenario: Some(scenario.clone()),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let resumed = direct
+        .request("thread/resume", json!({ "threadId": old_id }))
+        .await
+        .expect("direct thread/resume");
+    assert_eq!(resumed["thread"]["name"], "Earlier work");
+    let direct_exit = direct
+        .exit_sessions
+        .lock()
+        .expect("exit_sessions")
+        .get(&old_id)
+        .cloned()
+        .expect("exit info");
+    assert_eq!(direct_exit.title.as_deref(), Some("Earlier work"));
+    drop(direct);
+
+    // Part B: Resuming child-1 creates a title-less stub parent thread for old-1 in memory
+    // (before any all-cwd thread/list), so resuming old-1 afterwards must backfill its title
+    // from session/list even with mismatched cwd hint and emit thread/name/updated.
+    let mut with_stub = Harness::start(HarnessConfig {
+        scenario: Some(scenario),
+        ..HarnessConfig::default()
+    })
+    .await;
+    let child_list = with_stub
+        .request("thread/list", json!({ "cwd": "/child" }))
+        .await
+        .expect("filtered thread/list");
+    assert_eq!(child_list["data"].as_array().map(Vec::len), Some(1));
+    let child_id = child_list["data"][0]["id"]
+        .as_str()
+        .expect("child id")
+        .to_string();
+    let child_resumed = with_stub
+        .request("thread/resume", json!({ "threadId": child_id }))
+        .await
+        .expect("resume child");
+    assert_eq!(child_resumed["thread"]["forkedFromId"], old_id);
+
+    let parent_resumed = with_stub
+        .request("thread/resume", json!({ "threadId": old_id }))
+        .await
+        .expect("resume stubbed parent");
+    assert_eq!(parent_resumed["thread"]["name"], "Earlier work");
+    let updated = with_stub.next("thread/name/updated").await;
+    assert_eq!(updated["params"]["threadId"], old_id);
+    assert_eq!(updated["params"]["threadName"], "Earlier work");
+    let stub_exit = with_stub
+        .exit_sessions
+        .lock()
+        .expect("exit_sessions")
+        .get(&old_id)
+        .cloned()
+        .expect("exit info");
+    assert_eq!(stub_exit.title.as_deref(), Some("Earlier work"));
+}
+
+#[tokio::test]
+async fn rename_slash_command_filtered_only_when_agent_supports_set_title() {
+    let commands = json!([
+        {"name": "rename", "description": "Rename via agent prompt"},
+        {"name": "review", "description": "Review changes"}
+    ]);
+    let mut harness = Harness::start(HarnessConfig {
+        agents: vec![
+            ("with_title".to_string(), "With Title".to_string()),
+            ("no_title".to_string(), "No Title".to_string()),
+        ],
+        agent_scenarios: vec![
+            (
+                "with_title".to_string(),
+                json!({
+                    "capabilities": { "title": true },
+                    "commands": commands
+                }),
+            ),
+            (
+                "no_title".to_string(),
+                json!({
+                    "capabilities": { "title": false },
+                    "commands": commands
+                }),
+            ),
+        ],
+        ..HarnessConfig::default()
+    })
+    .await;
+
+    let with_title_tid = harness.start_thread_on("with_title").await;
+    let filtered_names = loop {
+        let note = harness.next("acpc/availableCommands/updated").await;
+        if note["params"]["threadId"] == with_title_tid {
+            let cmds = note["params"]["commands"].as_array().expect("commands");
+            if !cmds.is_empty() {
+                break cmds
+                    .iter()
+                    .filter_map(|c| c["name"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>();
+            }
+        }
+    };
+    assert_eq!(filtered_names, vec!["review"]);
+
+    let no_title_tid = harness.start_thread_on("no_title").await;
+    let unfiltered_names = loop {
+        let note = harness.next("acpc/availableCommands/updated").await;
+        if note["params"]["threadId"] == no_title_tid {
+            let cmds = note["params"]["commands"].as_array().expect("commands");
+            if !cmds.is_empty() {
+                break cmds
+                    .iter()
+                    .filter_map(|c| c["name"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>();
+            }
+        }
+    };
+    assert_eq!(unfiltered_names, vec!["rename", "review"]);
 }

@@ -482,6 +482,21 @@ impl AgentConnection {
         Ok(())
     }
 
+    pub async fn set_session_title(
+        &self,
+        session_id: acp::SessionId,
+        title: String,
+    ) -> Result<acp::SetSessionTitleResponse, AcpError> {
+        if !self.caps.set_session_title() {
+            return Err(AcpError::unsupported("session/set_title"));
+        }
+        Ok(self
+            .cx
+            .send_request(acp::SetSessionTitleRequest::new(session_id, title))
+            .block_task()
+            .await?)
+    }
+
     /// Start a prompt turn. Its completion arrives as
     /// [`AgentEvent::PromptFinished`] after every update the agent sent first.
     pub fn prompt(&self, request: acp::PromptRequest) -> Result<PromptId, AcpError> {

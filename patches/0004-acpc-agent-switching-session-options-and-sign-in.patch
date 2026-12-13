@@ -10,13 +10,13 @@ loop, so the bridge can ask the user to pick a sign-in method
 (acpc/auth/select) and run a terminal sign-in command with the TUI's
 terminal (acpc/terminal/run) while it is pending.
 ---
- codex-rs/tui/src/acpc.rs                      | 117 +++++++
+ codex-rs/tui/src/acpc.rs                      | 122 +++++++
  codex-rs/tui/src/app.rs                       |   1 +
  codex-rs/tui/src/app/acpc.rs                  | 284 +++++++++++++++
  codex-rs/tui/src/app/app_server_events.rs     |   3 +
  codex-rs/tui/src/app/event_dispatch.rs        |   3 +
  codex-rs/tui/src/app/tests/startup.rs         |  27 ++
- codex-rs/tui/src/app/thread_routing.rs        |   5 +-
+ codex-rs/tui/src/app/thread_routing.rs        |  13 +-
  codex-rs/tui/src/app_event.rs                 |   2 +
  codex-rs/tui/src/bottom_pane/mod.rs           |  81 ++++-
  codex-rs/tui/src/chatwidget/acpc.rs           | 329 +++++++++++++++++-
@@ -25,11 +25,11 @@ terminal (acpc/terminal/run) while it is pending.
  codex-rs/tui/src/lib.rs                       |  29 +-
  codex-rs/tui/src/resume_picker.rs             |  23 +-
  codex-rs/tui/src/slash_command.rs             |   9 +
- 15 files changed, 913 insertions(+), 12 deletions(-)
+ 15 files changed, 926 insertions(+), 12 deletions(-)
  create mode 100644 codex-rs/tui/src/app/acpc.rs
 
 diff --git a/codex-rs/tui/src/acpc.rs b/codex-rs/tui/src/acpc.rs
-index f919f8d..03391c8 100644
+index 21e4ee7..10703c0 100644
 --- a/codex-rs/tui/src/acpc.rs
 +++ b/codex-rs/tui/src/acpc.rs
 @@ -84,6 +84,8 @@ pub(crate) fn builtin_allowed(command: crate::slash_command::SlashCommand) -> bo
@@ -41,10 +41,25 @@ index f919f8d..03391c8 100644
              | SlashCommand::Keymap
              | SlashCommand::Vim
              | SlashCommand::New
-@@ -122,3 +124,118 @@ pub(crate) fn agent_shadows<'a>(
+@@ -123,3 +125,123 @@ pub(crate) fn agent_shadows<'a>(
  ) -> bool {
      enabled() && !is_reserved(name) && agent_commands.any(|command| command == name)
  }
++
++/// Extract the JSON-RPC server error message returned by the bridge, falling
++/// back to the full error chain.
++pub(crate) fn server_error_message(err: &color_eyre::Report) -> String {
++    err.chain()
++        .find_map(|cause| {
++            match cause.downcast_ref::<codex_app_server_client::TypedRequestError>()? {
++                codex_app_server_client::TypedRequestError::Server { source, .. } => {
++                    Some(source.message.clone())
++                }
++                other => Some(other.to_string()),
++            }
++        })
++        .unwrap_or_else(|| format!("{err:#}"))
++}
 +
 +/// Why `acpc resume <id>` cannot open a session. The bridge's own message
 +/// (sign-in needed, no agent has the session, ...) replaces Codex's.
@@ -58,17 +73,7 @@ index f919f8d..03391c8 100644
 +            "No saved session found with ID {id}. Run `acpc {action}` without an ID to choose from existing sessions."
 +        );
 +    };
-+    let reason = err
-+        .chain()
-+        .find_map(|cause| {
-+            match cause.downcast_ref::<codex_app_server_client::TypedRequestError>()? {
-+                codex_app_server_client::TypedRequestError::Server { source, .. } => {
-+                    Some(source.message.clone())
-+                }
-+                other => Some(other.to_string()),
-+            }
-+        })
-+        .unwrap_or_else(|| format!("{err:#}"));
++    let reason = server_error_message(err);
 +    format!("acpc could not open session {id}: {reason}")
 +}
 +
@@ -529,7 +534,7 @@ index 04d2c4e..dd9ff90 100644
  async fn ignore_same_thread_resume_allows_reattaching_displayed_inactive_thread() {
      let mut app = make_test_app().await;
 diff --git a/codex-rs/tui/src/app/thread_routing.rs b/codex-rs/tui/src/app/thread_routing.rs
-index ccd5d3f..3bc1196 100644
+index ccd5d3f..92099fb 100644
 --- a/codex-rs/tui/src/app/thread_routing.rs
 +++ b/codex-rs/tui/src/app/thread_routing.rs
 @@ -262,7 +262,10 @@ impl App {
@@ -544,6 +549,21 @@ index ccd5d3f..3bc1196 100644
              || self.active_thread_id != Some(target_session.thread_id)
              || self
                  .thread_event_channels
+@@ -842,6 +845,14 @@ impl App {
+             }
+             AppCommand::SetThreadName { name } => {
+                 let name = name.to_string();
++                if crate::acpc::enabled() {
++                    if let Err(err) = app_server.thread_set_name(thread_id, name).await {
++                        self.chat_widget
++                            .add_error_message(crate::acpc::server_error_message(&err));
++                    }
++                    self.cancel_thread_title_generation(thread_id);
++                    return Ok(true);
++                }
+                 app_server.thread_set_name(thread_id, name.clone()).await?;
+                 self.chat_widget.expect_manual_thread_name(thread_id, name);
+                 self.cancel_thread_title_generation(thread_id);
 diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
 index 07f509d..f0a625a 100644
 --- a/codex-rs/tui/src/app_event.rs

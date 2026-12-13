@@ -27,5 +27,6 @@ pub use agents::ConnectedAgent;
 pub use ext::AGENT_CONFIG_KEY;
 pub use server::BridgeOptions;
 pub use server::BridgeTransport;
+pub use server::SessionExitInfo;
 pub use server::serve;
 pub use server::start;

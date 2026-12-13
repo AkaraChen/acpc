@@ -39,6 +39,7 @@ async fn initialize_advertises_capabilities() {
     let sessions = &caps.session_capabilities;
     assert!(sessions.list.is_some() && sessions.resume.is_some());
     assert!(sessions.close.is_some() && sessions.delete.is_some());
+    assert!(sessions.title.is_some());
     assert!(caps.auth.logout.is_some());
     assert!(response.auth_methods.is_empty());
     let info = response.agent_info.expect("agent info");
@@ -580,6 +581,102 @@ async fn scripted_notice_usage_and_wait_for_cancel() {
             conn.cx
                 .send_notification(acp::CancelNotification::new(session.session_id))?;
             prompt.block_task().await?;
+            Ok(())
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn set_session_title_supports_active_unloaded_normalization_and_errors() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let cwd = cwd_dir.path().to_path_buf();
+    let scenario = json!({
+        "sessions": [{
+            "session_id": "hist-1",
+            "cwd": cwd.display().to_string(),
+            "title": "Initial History Title",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "history": []
+        }]
+    });
+    let agent = MockAgent::new(Some(scenario));
+    agent
+        .connect(async |mut conn| {
+            // 1) Active session rename normalizes whitespace and updates session/list.
+            let active_id = conn.start(&cwd).await;
+            conn.until_commands().await;
+            let active_res = conn
+                .request(acp::SetSessionTitleRequest::new(
+                    active_id.clone(),
+                    "  Fix   auth\n\tflow  ",
+                ))
+                .await?;
+            assert_eq!(active_res.title, "Fix auth flow");
+
+            // 2) Historical unloaded session can be renamed without session/load.
+            let hist_id = acp::SessionId::new("hist-1");
+            let hist_res = conn
+                .request(acp::SetSessionTitleRequest::new(
+                    hist_id.clone(),
+                    "  Updated   History  ",
+                ))
+                .await?;
+            assert_eq!(hist_res.title, "Updated History");
+
+            let listed = conn.request(acp::ListSessionsRequest::new()).await?;
+            let active_title = listed
+                .sessions
+                .iter()
+                .find(|s| s.session_id == active_id)
+                .and_then(|s| s.title.as_deref());
+            let hist_title = listed
+                .sessions
+                .iter()
+                .find(|s| s.session_id == hist_id)
+                .and_then(|s| s.title.as_deref());
+            assert_eq!(active_title, Some("Fix auth flow"));
+            assert_eq!(hist_title, Some("Updated History"));
+
+            // 3) Blank title returns -32602 (InvalidParams) without altering stored title.
+            let blank_err = conn
+                .request(acp::SetSessionTitleRequest::new(
+                    active_id.clone(),
+                    "   \t\n  ",
+                ))
+                .await
+                .expect_err("blank title should fail");
+            assert_eq!(blank_err.code, ErrorCode::INVALID_PARAMS);
+
+            // 4) Unknown session returns -32002 (ResourceNotFound).
+            let missing_err = conn
+                .request(acp::SetSessionTitleRequest::new(
+                    acp::SessionId::new("no-such-session"),
+                    "Valid Title",
+                ))
+                .await
+                .expect_err("unknown session should fail");
+            assert_eq!(missing_err.code, ErrorCode::RESOURCE_NOT_FOUND);
+            Ok(())
+        })
+        .await;
+
+    // 5) Capability disabled omits sessionCapabilities.title and returns -32601.
+    let disabled = MockAgent::new(Some(json!({
+        "capabilities": { "title": false }
+    })));
+    disabled
+        .connect(async |conn| {
+            let init = conn.initialize(acp::ClientCapabilities::new()).await;
+            assert!(init.agent_capabilities.session_capabilities.title.is_none());
+            let created = conn.request(acp::NewSessionRequest::new(&cwd)).await?;
+            let err = conn
+                .request(acp::SetSessionTitleRequest::new(
+                    created.session_id,
+                    "Disallowed",
+                ))
+                .await
+                .expect_err("title capability disabled");
+            assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND);
             Ok(())
         })
         .await;

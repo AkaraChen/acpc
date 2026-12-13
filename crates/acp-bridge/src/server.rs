@@ -50,6 +50,14 @@ pub(crate) const INTERNAL_ERROR: i64 = -32603;
 /// closes stdin (upstream's app-server drains RPCs for the same time).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Metadata the CLI reads on exit to print the session's title and `acpc resume` hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionExitInfo {
+    pub agent: String,
+    pub resumable: bool,
+    pub title: Option<String>,
+}
+
 /// Static configuration for one bridge instance.
 #[derive(Clone)]
 pub struct BridgeOptions {
@@ -62,10 +70,9 @@ pub struct BridgeOptions {
     pub client: ClientOptions,
     pub mcp_servers: Vec<acp::McpServer>,
     pub user_agent: String,
-    /// Filled with the ids of threads whose agent can list and reopen
-    /// sessions, i.e. the ones `acpc resume -a <agent> <id>` can continue,
-    /// mapped to that agent's slug.
-    pub resumable: Arc<Mutex<HashMap<String, String>>>,
+    /// Filled with per-thread metadata (`agent`, `resumable`, `title`) so `acpc`
+    /// can print the session title and `acpc resume -a <agent> <id>` hint on exit.
+    pub exit_sessions: Arc<Mutex<HashMap<String, SessionExitInfo>>>,
     /// Approve every agent permission request without asking (picking the
     /// agent's allow option), and report "never ask, full access" so the
     /// TUI shows YOLO mode. Elicitations are still shown.
