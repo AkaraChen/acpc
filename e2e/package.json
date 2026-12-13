@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
+    "test:cc-remote": "vitest run tests/10-cc-remote-c1-tools-parity.e2e.test.ts tests/11-cc-remote-c2-permissions-modes.e2e.test.ts tests/12-cc-remote-c3-ssh-daemon-reconnect.e2e.test.ts tests/13-cc-remote-c4-transcript-resume.e2e.test.ts tests/14-cc-remote-c5-mcp-subagent-image.e2e.test.ts tests/15-cc-remote-c6-fork-controls-orphans.e2e.test.ts",
     "typecheck": "tsc --noEmit",
     "verify:fs-terminal": "node scripts/verify-fs-terminal.mjs",
-    "report": "node scripts/build-report.mjs"
+    "report": "node scripts/build-report.mjs",
+    "report:cc-remote": "node scripts/build-cc-remote-report.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "^0.117.1",
