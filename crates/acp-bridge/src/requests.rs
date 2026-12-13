@@ -337,11 +337,48 @@ pub(crate) fn dispatch(bridge: &mut Bridge, conn: ConnectionId, request: ClientR
         }
         ClientRequest::ThreadShellCommand { request_id, params } => {
             // acpc does not run commands itself; agents own execution.
+            let thread_id = params.thread_id;
             bridge.respond(conn, request_id, ThreadShellCommandResponse {});
             bridge.notify(ServerNotification::Warning(WarningNotification {
-                thread_id: Some(params.thread_id),
+                thread_id: Some(thread_id.clone()),
                 message: "acpc does not run shell commands; ask the agent instead.".to_string(),
             }));
+            // The TUI marks `user_turn_pending_start = true` before dispatching
+            // `thread/shellCommand`; emit an empty no-op turn when idle so
+            // subsequent prompts are not stuck in `Queued follow-up inputs`.
+            let has_active_turn = bridge
+                .threads
+                .get(&thread_id)
+                .is_some_and(|thread| thread.active.is_some());
+            if !has_active_turn {
+                let turn_id = format!("{thread_id}-shell-noop");
+                bridge.notify(ServerNotification::TurnStarted(
+                    codex_app_server_protocol::TurnStartedNotification {
+                        thread_id: thread_id.clone(),
+                        turn: crate::records::turn(
+                            &turn_id,
+                            Vec::new(),
+                            codex_app_server_protocol::TurnStatus::InProgress,
+                            None,
+                            None,
+                            None,
+                        ),
+                    },
+                ));
+                bridge.notify(ServerNotification::TurnCompleted(
+                    codex_app_server_protocol::TurnCompletedNotification {
+                        thread_id,
+                        turn: crate::records::turn(
+                            &turn_id,
+                            Vec::new(),
+                            codex_app_server_protocol::TurnStatus::Completed,
+                            None,
+                            None,
+                            None,
+                        ),
+                    },
+                ));
+            }
         }
         ClientRequest::AcpcAgentList { request_id, .. } => {
             let response = codex_app_server_protocol::AcpcAgentListResponse {
@@ -423,7 +460,14 @@ fn model_list(bridge: &mut Bridge, conn: ConnectionId, id: RequestId) {
             &thread.agent_name,
             thread.image_input,
         ),
-        None => models::catalog(&[], &name, false),
+        None => {
+            let options = bridge.agents.prepared_options(&current).unwrap_or(&[]);
+            let image_input = bridge
+                .agents
+                .connection(&current)
+                .is_none_or(|connection| connection.caps().prompt_image());
+            models::catalog(options, &name, image_input)
+        }
     };
     bridge.respond(
         conn,

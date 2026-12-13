@@ -9,6 +9,7 @@
 //! - everything else → `DynamicToolCall` titled with the agent's title
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use acp_client::schema as acp;
 use codex_app_server_protocol::CommandAction;
@@ -136,14 +137,34 @@ pub(crate) fn outcome(call: &acp::ToolCall) -> Outcome {
     }
 }
 
+fn shell_description(call: &acp::ToolCall) -> Option<&str> {
+    if call.kind != acp::ToolKind::Execute {
+        return None;
+    }
+    let input = call.raw_input.as_ref()?;
+    ["description", "command_description"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(serde_json::Value::as_str))
+        .filter(|text| !text.is_empty())
+}
+
 /// Plain text produced by the call so far.
 pub(crate) fn output_text(call: &acp::ToolCall) -> String {
+    let description = shell_description(call);
     let mut parts: Vec<String> = call
         .content
         .iter()
         .filter_map(|content| match content {
             acp::ToolCallContent::Content(content) => {
-                Some(unfence(&display_text(&content.content)))
+                let raw = display_text(&content.content);
+                // claude-agent-acp emits the input `description` as plain
+                // text before the command runs; actual terminal output arrives
+                // either wrapped in a ```console fence or via raw_output.
+                if description.is_some_and(|desc| desc == raw) {
+                    None
+                } else {
+                    Some(unfence(&raw))
+                }
             }
             _ => None,
         })
@@ -153,7 +174,16 @@ pub(crate) fn output_text(call: &acp::ToolCall) -> String {
         && let Some(raw) = &call.raw_output
     {
         match raw {
-            serde_json::Value::String(text) => parts.push(text.clone()),
+            serde_json::Value::String(text) => {
+                let silent_sentinel = call.kind == acp::ToolKind::Execute
+                    && matches!(
+                        text.as_str(),
+                        "(Bash completed with no output)" | "(PowerShell completed with no output)"
+                    );
+                if !silent_sentinel {
+                    parts.push(text.clone());
+                }
+            }
             serde_json::Value::Null => {}
             other => {
                 if let Some(text) = ["output", "stdout", "result"]
@@ -302,7 +332,7 @@ pub(crate) fn payload(
         }
         ItemKind::FileChange => ThreadItemPayload::FileChange {
             id: item_id.to_string(),
-            changes: file_changes(call),
+            changes: file_changes(call, cwd),
             status: match outcome {
                 Outcome::Running => PatchApplyStatus::InProgress,
                 Outcome::Completed => PatchApplyStatus::Completed,
@@ -340,7 +370,7 @@ pub(crate) fn payload(
     }
 }
 
-fn file_changes(call: &acp::ToolCall) -> Vec<FileUpdateChange> {
+fn file_changes(call: &acp::ToolCall, cwd: &Path) -> Vec<FileUpdateChange> {
     let diffs: Vec<&acp::Diff> = call
         .content
         .iter()
@@ -364,7 +394,7 @@ fn file_changes(call: &acp::ToolCall) -> Vec<FileUpdateChange> {
             })
             .collect();
     }
-    let starts = hunk_starts(&diffs, &call.locations);
+    let starts = hunk_starts(&diffs, &call.locations, cwd);
     // One change per path: an agent may send a diff block per hunk
     // (claude-agent-acp does once the edit is done), and the TUI keys
     // changes by path, so separate blocks would hide each other.
@@ -436,22 +466,115 @@ fn file_changes(call: &acp::ToolCall) -> Vec<FileUpdateChange> {
 }
 
 /// The first new line of each diff block, when every block has a location
-/// that names it. claude-agent-acp reports a finished edit as one block per
-/// hunk (the hunk's lines, context included) plus one location per hunk.
-fn hunk_starts(diffs: &[&acp::Diff], locations: &[acp::ToolCallLocation]) -> Option<Vec<u32>> {
-    if diffs.len() != locations.len() {
-        return None;
+/// that names it or matches the target file on disk. claude-agent-acp reports
+/// a finished edit as one block per hunk plus one location per hunk; codex-acp
+/// sends snippet diff blocks with empty locations.
+fn hunk_starts(
+    diffs: &[&acp::Diff],
+    locations: &[acp::ToolCallLocation],
+    cwd: &Path,
+) -> Option<Vec<u32>> {
+    if diffs.len() == locations.len()
+        && let Some(located) = diffs
+            .iter()
+            .zip(locations)
+            .map(|(diff, location)| {
+                (location.path == diff.path)
+                    .then_some(location.line)
+                    .flatten()
+                    .filter(|line| *line > 0)
+            })
+            .collect::<Option<Vec<u32>>>()
+    {
+        return Some(located);
     }
-    diffs
-        .iter()
-        .zip(locations)
-        .map(|(diff, location)| {
-            (location.path == diff.path)
-                .then_some(location.line)
-                .flatten()
-                .filter(|line| *line > 0)
-        })
-        .collect()
+    locate_hunks_on_disk(diffs, cwd)
+}
+
+fn find_snippet(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .match_indices(needle)
+        .find(|&(pos, _)| pos == 0 || haystack.as_bytes()[pos - 1] == b'\n')
+        .map(|(pos, _)| pos)
+        .or_else(|| haystack.find(needle))
+}
+
+fn start_line_at(text: &str, byte_pos: usize) -> Option<u32> {
+    let newlines = text[..byte_pos].bytes().filter(|&b| b == b'\n').count();
+    u32::try_from(newlines + 1).ok()
+}
+
+fn match_hunks_post_edit(disk: &str, blocks: &[&acp::Diff]) -> Option<Vec<u32>> {
+    let mut cursor = 0_usize;
+    let mut starts = Vec::with_capacity(blocks.len());
+    for diff in blocks {
+        if air_patch(diff).is_some() || diff.old_text.is_none() {
+            starts.push(1);
+            continue;
+        }
+        if diff.new_text.is_empty() {
+            return None;
+        }
+        let rel = find_snippet(&disk[cursor..], &diff.new_text)?;
+        let abs = cursor + rel;
+        starts.push(start_line_at(disk, abs)?);
+        cursor = abs + diff.new_text.len();
+    }
+    Some(starts)
+}
+
+fn match_hunks_pre_edit(disk: &str, blocks: &[&acp::Diff]) -> Option<Vec<u32>> {
+    let mut cursor = 0_usize;
+    let mut delta = 0_i64;
+    let mut starts = Vec::with_capacity(blocks.len());
+    for diff in blocks {
+        if air_patch(diff).is_some() {
+            starts.push(1);
+            continue;
+        }
+        let Some(old) = diff.old_text.as_deref() else {
+            starts.push(1);
+            continue;
+        };
+        if old.is_empty() {
+            return None;
+        }
+        let rel = find_snippet(&disk[cursor..], old)?;
+        let abs = cursor + rel;
+        let old_start = i64::from(start_line_at(disk, abs)?);
+        let new_start = u32::try_from((old_start + delta).max(1)).ok()?;
+        starts.push(new_start);
+        delta += line_count(&diff.new_text) - line_count(old);
+        cursor = abs + old.len();
+    }
+    Some(starts)
+}
+
+fn locate_hunks_on_disk(diffs: &[&acp::Diff], cwd: &Path) -> Option<Vec<u32>> {
+    let mut groups: Vec<(&Path, Vec<usize>)> = Vec::new();
+    for (index, diff) in diffs.iter().enumerate() {
+        match groups.iter_mut().find(|(p, _)| *p == diff.path.as_path()) {
+            Some((_, members)) => members.push(index),
+            None => groups.push((diff.path.as_path(), vec![index])),
+        }
+    }
+    let mut starts = vec![1_u32; diffs.len()];
+    for (path, members) in groups {
+        let blocks: Vec<&acp::Diff> = members.iter().map(|&idx| diffs[idx]).collect();
+        if blocks
+            .iter()
+            .all(|diff| air_patch(diff).is_some() || diff.old_text.is_none())
+        {
+            continue;
+        }
+        let disk = read_text_file(path, cwd)?;
+        let group_starts = match_hunks_post_edit(&disk, &blocks)
+            .or_else(|| match_hunks_pre_edit(&disk, &blocks))?;
+        for (idx, line) in members.into_iter().zip(group_starts) {
+            starts[idx] = line;
+        }
+    }
+    Some(starts)
 }
 
 fn line_count(text: &str) -> i64 {
@@ -564,6 +687,22 @@ fn air_patch(diff: &acp::Diff) -> Option<AirPatch> {
 
 const MAX_RESOLVED_FILE_BYTES: u64 = 1024 * 1024;
 
+fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn read_text_file(path: &Path, cwd: &Path) -> Option<String> {
+    let resolved = resolve_path(path, cwd);
+    std::fs::metadata(&resolved)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() <= MAX_RESOLVED_FILE_BYTES)
+        .and_then(|_| std::fs::read_to_string(&resolved).ok())
+}
+
 /// Turn the optimistic diffs of a call that has not run yet into diffs of
 /// the whole file, by reading the file as it is now. Agents build these
 /// diffs from the tool input alone: claude-agent-acp sends a Write as the
@@ -577,40 +716,91 @@ pub(crate) fn resolve_against_files(call: &mut acp::ToolCall, cwd: &Path) {
         .and_then(|input| input.get("replace_all"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    for content in &mut call.content {
+    let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    for (index, content) in call.content.iter().enumerate() {
         let acp::ToolCallContent::Diff(diff) = content else {
             continue;
         };
         if air_patch(diff).is_some() {
             continue;
         }
-        let path = if diff.path.is_absolute() {
-            diff.path.clone()
-        } else {
-            cwd.join(&diff.path)
-        };
-        let Some(text) = std::fs::metadata(&path)
-            .ok()
-            .filter(|meta| meta.is_file() && meta.len() <= MAX_RESOLVED_FILE_BYTES)
-            .and_then(|_| std::fs::read_to_string(&path).ok())
-        else {
+        let path = resolve_path(&diff.path, cwd);
+        match groups.iter_mut().find(|(p, _)| *p == path) {
+            Some((_, members)) => members.push(index),
+            None => groups.push((path, vec![index])),
+        }
+    }
+
+    let mut drop_indices = Vec::new();
+    for (path, members) in groups {
+        let Some(text) = read_text_file(&path, cwd) else {
             continue;
         };
-        match diff.old_text.as_deref() {
-            None if text != diff.new_text => diff.old_text = Some(text),
-            Some(old) if !old.is_empty() && old != text => {
-                let found = text.matches(old).count();
-                if found == 1 || (replace_all && found > 0) {
-                    diff.new_text = if replace_all {
-                        text.replace(old, &diff.new_text)
-                    } else {
-                        text.replacen(old, &diff.new_text, 1)
-                    };
-                    diff.old_text = Some(text);
+        if members.len() == 1 {
+            let acp::ToolCallContent::Diff(diff) = &mut call.content[members[0]] else {
+                continue;
+            };
+            match diff.old_text.as_deref() {
+                None if text != diff.new_text => diff.old_text = Some(text),
+                Some(old) if !old.is_empty() && old != text => {
+                    let found = text.matches(old).count();
+                    if found == 1 || (replace_all && found > 0) {
+                        diff.new_text = if replace_all {
+                            text.replace(old, &diff.new_text)
+                        } else {
+                            text.replacen(old, &diff.new_text, 1)
+                        };
+                        diff.old_text = Some(text);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+            continue;
         }
+        let mut current = text.clone();
+        let mut applied_all = true;
+        for &idx in &members {
+            let acp::ToolCallContent::Diff(diff) = &call.content[idx] else {
+                applied_all = false;
+                break;
+            };
+            let Some(old) = diff.old_text.as_deref() else {
+                applied_all = false;
+                break;
+            };
+            if old.is_empty() || old == text {
+                applied_all = false;
+                break;
+            }
+            let found = current.matches(old).count();
+            if found == 1 || (replace_all && found > 0) {
+                current = if replace_all {
+                    current.replace(old, &diff.new_text)
+                } else {
+                    current.replacen(old, &diff.new_text, 1)
+                };
+            } else {
+                applied_all = false;
+                break;
+            }
+        }
+        if applied_all
+            && current != text
+            && let acp::ToolCallContent::Diff(first) = &mut call.content[members[0]]
+        {
+            first.old_text = Some(text);
+            first.new_text = current;
+            drop_indices.extend_from_slice(&members[1..]);
+        }
+    }
+
+    if !drop_indices.is_empty() {
+        let mut index = 0_usize;
+        call.content.retain(|_| {
+            let keep = !drop_indices.contains(&index);
+            index += 1;
+            keep
+        });
     }
 }
 
@@ -703,7 +893,10 @@ mod tests {
 
     #[test]
     fn created_file_carries_its_content() {
-        let changes = file_changes(&edit(vec![diff("/n.txt", None, "one\ntwo\n")]));
+        let changes = file_changes(
+            &edit(vec![diff("/n.txt", None, "one\ntwo\n")]),
+            Path::new("/"),
+        );
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, PatchChangeKind::Add);
         assert_eq!(changes[0].diff, "one\ntwo\n");
@@ -721,7 +914,7 @@ mod tests {
             acp::ToolCallLocation::new("/f.txt").line(4),
             acp::ToolCallLocation::new("/f.txt").line(21),
         ]);
-        let changes = file_changes(&call);
+        let changes = file_changes(&call, Path::new("/"));
         assert_eq!(changes.len(), 1);
         assert_eq!(
             changes[0].diff,
@@ -736,14 +929,17 @@ mod tests {
             diff("/f.txt", Some("b"), "B"),
             diff("/f.txt", Some("y"), "Y"),
         ]);
-        let changes = file_changes(&call);
+        let changes = file_changes(&call, Path::new("/"));
         assert_eq!(changes.len(), 1);
         assert_eq!(counts(&changes[0]), (2, 2));
     }
 
     #[test]
     fn edit_strings_diff_without_newline_markers() {
-        let changes = file_changes(&edit(vec![diff("/f.txt", Some("beta"), "BETA")]));
+        let changes = file_changes(
+            &edit(vec![diff("/f.txt", Some("beta"), "BETA")]),
+            Path::new("/"),
+        );
         assert_eq!(changes[0].diff, "@@ -1 +1 @@\n-beta\n+BETA\n");
     }
 
@@ -758,7 +954,10 @@ mod tests {
             }}}
         }))
         .expect("meta");
-        let changes = file_changes(&edit(vec![acp::ToolCallContent::Diff(block)]));
+        let changes = file_changes(
+            &edit(vec![acp::ToolCallContent::Diff(block)]),
+            Path::new("/"),
+        );
         assert_eq!(changes[0].kind, PatchChangeKind::Update { move_path: None });
         assert_eq!(changes[0].diff, "@@ -2 +2 @@\n-b\n+B\n");
     }
@@ -823,7 +1022,7 @@ mod tests {
             diff(&path(&created), None, "one\n"),
         ]);
         resolve_against_files(&mut call, dir.path());
-        let changes = file_changes(&call);
+        let changes = file_changes(&call, dir.path());
         assert_eq!(changes[0].kind, PatchChangeKind::Update { move_path: None });
         assert_eq!(counts(&changes[0]), (1, 1));
         assert_eq!(
@@ -831,6 +1030,94 @@ mod tests {
             "@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
         );
         assert_eq!(changes[2].kind, PatchChangeKind::Add);
+    }
+
+    #[test]
+    fn execute_description_and_silent_sentinel_do_not_leak_output() {
+        let pending = acp::ToolCall::new("1", "true")
+            .kind(acp::ToolKind::Execute)
+            .raw_input(serde_json::json!({
+                "command": "true",
+                "description": "Silent check must not leak"
+            }))
+            .content(vec!["Silent check must not leak".into()]);
+        assert_eq!(output_text(&pending), "");
+
+        let silent_done = acp::ToolCall::new("1", "true")
+            .kind(acp::ToolKind::Execute)
+            .status(acp::ToolCallStatus::Completed)
+            .raw_input(serde_json::json!({
+                "command": "true",
+                "command_description": "Silent alias"
+            }))
+            .content(vec!["Silent alias".into()])
+            .raw_output(serde_json::json!("(Bash completed with no output)"));
+        assert_eq!(output_text(&silent_done), "");
+
+        // If a command genuinely echoes its own description to stdout, it comes fenced.
+        let echoed_same = acp::ToolCall::new("2", "echo Silent check")
+            .kind(acp::ToolKind::Execute)
+            .status(acp::ToolCallStatus::Completed)
+            .raw_input(serde_json::json!({
+                "command": "echo Silent check",
+                "description": "Silent check"
+            }))
+            .content(vec!["```console\nSilent check\n```".into()]);
+        assert_eq!(output_text(&echoed_same), "Silent check");
+    }
+
+    #[test]
+    fn multi_hunk_unlocated_diffs_resolve_and_locate_against_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("calc.ts");
+        let mut lines: Vec<String> = vec![
+            "// Header".into(),
+            "export function add(a: number, b: number) {".into(),
+            "  return a - b;".into(),
+            "}".into(),
+        ];
+        for i in 1..=15 {
+            lines.push(format!("export const C_{i} = {i};"));
+        }
+        lines.extend([
+            "export function mul(a: number, b: number) {".into(),
+            "  return a + b;".into(),
+            "}".into(),
+        ]);
+        let before = format!("{}\n", lines.join("\n"));
+        std::fs::write(&file, &before).expect("write before");
+        let path_str = file.to_str().expect("utf-8").to_string();
+
+        let h1_old = "export function add(a: number, b: number) {\n  return a - b;\n}";
+        let h1_new = "export function add(a: number, b: number) {\n  return a + b;\n}";
+        let h2_old = "export function mul(a: number, b: number) {\n  return a + b;\n}";
+        let h2_new = "export function mul(a: number, b: number) {\n  return a * b;\n}";
+
+        // Pre-edit permission resolution combines multiple snippets into one file diff.
+        let mut pending_call = edit(vec![
+            diff(&path_str, Some(h1_old), h1_new),
+            diff(&path_str, Some(h2_old), h2_new),
+        ]);
+        resolve_against_files(&mut pending_call, dir.path());
+        let pre_changes = file_changes(&pending_call, dir.path());
+        assert_eq!(pre_changes.len(), 1);
+        assert!(pre_changes[0].diff.contains("@@ -1,6 +1,6 @@"));
+        assert!(pre_changes[0].diff.contains("@@ -18,5 +18,5 @@"));
+        assert_eq!(counts(&pre_changes[0]), (2, 2));
+
+        // Post-edit completion locates unlocated snippets at real file line numbers.
+        let after = before.replace(h1_old, h1_new).replace(h2_old, h2_new);
+        std::fs::write(&file, &after).expect("write after");
+        let completed_call = edit(vec![
+            diff(&path_str, Some(h1_old), h1_new),
+            diff(&path_str, Some(h2_old), h2_new),
+        ])
+        .status(acp::ToolCallStatus::Completed);
+        let post_changes = file_changes(&completed_call, dir.path());
+        assert_eq!(post_changes.len(), 1);
+        assert!(post_changes[0].diff.contains("@@ -2,3 +2,3 @@"));
+        assert!(post_changes[0].diff.contains("@@ -20,3 +20,3 @@"));
+        assert_eq!(counts(&post_changes[0]), (2, 2));
     }
 
     #[test]

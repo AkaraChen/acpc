@@ -25,3 +25,7 @@ rustc-ice-*.txt
 
 # Generated upstream checkout (see scripts/sync-upstream)
 /third_party/
+
+# E2E test dependencies and generated run artifacts
+/e2e/node_modules/
+/e2e/results/

@@ -1322,3 +1322,72 @@ async fn resumed_claude_edits_keep_their_diffs() {
     assert_eq!(changes[1]["diff"], "@@ -1 +1 @@\n-beta\n+BETA\n");
     assert_eq!(change_counts(&changes[1]), (1, 1));
 }
+
+#[tokio::test]
+async fn model_list_before_thread_start_uses_prepared_options_and_image_cap() {
+    let mut prepared = Harness::start(HarnessConfig {
+        scenario: Some(scenario_with_models()),
+        prepare_initial_session: true,
+        ..HarnessConfig::default()
+    })
+    .await;
+    let models = prepared
+        .request("model/list", json!({}))
+        .await
+        .expect("model/list");
+    let data = models["data"].as_array().expect("data");
+    let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(ids, vec!["small", "large"]);
+    assert_eq!(data[0]["inputModalities"], json!(["text", "image"]));
+
+    let mut no_image = Harness::start(HarnessConfig {
+        scenario: Some(json!({
+            "capabilities": { "image": false },
+            "config_options": []
+        })),
+        prepare_initial_session: true,
+        ..HarnessConfig::default()
+    })
+    .await;
+    let fallback = no_image
+        .request("model/list", json!({}))
+        .await
+        .expect("model/list without image cap");
+    assert_eq!(fallback["data"][0]["id"], "agent-default");
+    assert_eq!(fallback["data"][0]["inputModalities"], json!(["text"]));
+}
+
+#[tokio::test]
+async fn shell_command_warns_and_completes_noop_turn_when_idle() {
+    let mut harness = Harness::start(HarnessConfig::default()).await;
+    let thread_id = harness.start_thread().await;
+    let response = harness
+        .request(
+            "thread/shellCommand",
+            json!({ "threadId": thread_id, "command": "ls" }),
+        )
+        .await
+        .expect("thread/shellCommand");
+    assert_eq!(response, json!({}));
+
+    let warning = harness.next("warning").await;
+    assert_eq!(warning["params"]["threadId"], thread_id);
+    assert_eq!(
+        warning["params"]["message"],
+        "acpc does not run shell commands; ask the agent instead."
+    );
+
+    let started = harness.next("turn/started").await;
+    assert_eq!(started["params"]["threadId"], thread_id);
+    assert_eq!(started["params"]["turn"]["status"], "inProgress");
+
+    let completed = harness.next("turn/completed").await;
+    assert_eq!(completed["params"]["threadId"], thread_id);
+    assert_eq!(completed["params"]["turn"]["status"], "completed");
+    assert_eq!(
+        completed["params"]["turn"]["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+}
