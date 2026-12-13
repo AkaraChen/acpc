@@ -6,6 +6,7 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "verify:fs-terminal": "node scripts/verify-fs-terminal.mjs",
     "report": "node scripts/build-report.mjs"
   },
   "dependencies": {

@@ -13,7 +13,9 @@ mod auth;
 mod capabilities;
 mod connection;
 mod error;
+mod fs;
 mod process;
+mod terminal;
 
 pub use agent_client_protocol::schema::MaybeUndefined;
 pub use agent_client_protocol::v1::schema;
@@ -21,6 +23,7 @@ pub use auth::TerminalAuthCommand;
 pub use auth::is_sensitive_env_var;
 pub use capabilities::AgentCaps;
 pub use capabilities::ClientOptions;
+pub use capabilities::FsOptions;
 pub use connection::AgentConnection;
 pub use connection::AgentEvent;
 pub use connection::LoadId;

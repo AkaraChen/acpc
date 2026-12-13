@@ -12,10 +12,12 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::PathBuf;
 
+use acp_bridge::AgentProfile;
 use acp_bridge::BridgeOptions;
 use acp_bridge::BridgeTransport;
 use acp_bridge::ConnectedAgent;
 use acp_client::ClientOptions;
+use acp_client::FsOptions;
 use anyhow::Context;
 use clap::Parser;
 use clap::Subcommand;
@@ -58,6 +60,22 @@ struct Cli {
     /// Same as `yolo = true` in config.toml.
     #[arg(long, global = true)]
     yolo: bool,
+
+    /// Enable client `fs/*` capabilities (`fs/read_text_file`, `fs/write_text_file`).
+    #[arg(long, global = true, overrides_with = "no_fs")]
+    fs: bool,
+
+    /// Disable client `fs/*` capabilities (overrides config.toml).
+    #[arg(long = "no-fs", global = true, overrides_with = "fs")]
+    no_fs: bool,
+
+    /// Enable client `terminal/*` and `_meta.terminal_output*` capabilities.
+    #[arg(long, global = true, overrides_with = "no_terminal")]
+    terminal: bool,
+
+    /// Disable client `terminal/*` and `_meta.terminal_output*` capabilities (overrides config.toml).
+    #[arg(long = "no-terminal", global = true, overrides_with = "terminal")]
+    no_terminal: bool,
 
     /// Optional first prompt.
     #[arg(value_name = "PROMPT")]
@@ -197,12 +215,56 @@ fn init_logging(home: &Home) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn client_options(terminal_auth: bool) -> ClientOptions {
+fn cli_fs_override(cli: &Cli) -> Option<FsOptions> {
+    if cli.fs {
+        Some(FsOptions::all())
+    } else if cli.no_fs {
+        Some(FsOptions::none())
+    } else {
+        None
+    }
+}
+
+fn cli_terminal_override(cli: &Cli) -> Option<bool> {
+    if cli.terminal {
+        Some(true)
+    } else if cli.no_terminal {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn resolve_capabilities(
+    cli: &Cli,
+    config: &Config,
+    agents: &mut [AgentProfile],
+) -> (FsOptions, bool) {
+    let fs_override = cli_fs_override(cli);
+    let terminal_override = cli_terminal_override(cli);
+    if fs_override.is_some() || terminal_override.is_some() {
+        for profile in agents {
+            if fs_override.is_some() {
+                profile.fs = fs_override;
+            }
+            if terminal_override.is_some() {
+                profile.terminal = terminal_override;
+            }
+        }
+    }
+    let fs = fs_override.unwrap_or_else(|| FsOptions::from(config.fs));
+    let terminal = terminal_override.unwrap_or(config.terminal);
+    (fs, terminal)
+}
+
+fn client_options(terminal_auth: bool, fs: FsOptions, terminal: bool) -> ClientOptions {
     ClientOptions {
         name: "acpc".to_string(),
         title: Some("acpc".to_string()),
         version: ACPC_VERSION.to_string(),
         terminal_auth,
+        fs,
+        terminal,
     }
 }
 
@@ -223,6 +285,7 @@ async fn run(cli: Cli, config: Config, home: Home, env_restore: EnvRestore) -> a
     for profile in &mut agents {
         profile.command.cwd = Some(cwd.clone());
     }
+    let (fs, terminal) = resolve_capabilities(&cli, &config, &mut agents);
     let interactive = !matches!(cli.command, Some(Command::AppServer));
     let resumable = std::sync::Arc::default();
     let options = BridgeOptions {
@@ -230,7 +293,7 @@ async fn run(cli: Cli, config: Config, home: Home, env_restore: EnvRestore) -> a
         default_agent: agent.clone(),
         codex_home: AbsolutePathBuf::from_absolute_path(&home.codex_home)?,
         default_cwd,
-        client: client_options(interactive),
+        client: client_options(interactive, fs, terminal),
         mcp_servers: config.mcp_servers(),
         user_agent: format!("acpc/{} (acpc {ACPC_VERSION})", env!("CARGO_PKG_VERSION")),
         resumable: std::sync::Arc::clone(&resumable),
@@ -356,4 +419,63 @@ async fn connect_initial_agent(
             .session
             .map(|session| (options.default_cwd.clone(), session)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acp_client::AgentCommand;
+    use pretty_assertions::assert_eq;
+
+    fn sample_profile(slug: &str, fs: Option<FsOptions>, terminal: Option<bool>) -> AgentProfile {
+        AgentProfile {
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            command: AgentCommand {
+                command: "echo".to_string(),
+                ..AgentCommand::default()
+            },
+            fs,
+            terminal,
+        }
+    }
+
+    #[test]
+    fn cli_capability_flags_override_config_and_support_no_flags() {
+        let config = Config {
+            fs: crate::config::FsConfig::Bool(true),
+            terminal: true,
+            ..Config::default()
+        };
+
+        // Without CLI flags: config.toml defaults and per-agent overrides apply.
+        let cli_none = Cli::try_parse_from(["acpc"]).expect("parse default");
+        let mut agents = vec![sample_profile("a", None, Some(false))];
+        let (fs, terminal) = resolve_capabilities(&cli_none, &config, &mut agents);
+        assert_eq!(fs, FsOptions::all());
+        assert!(terminal);
+        assert_eq!(agents[0].terminal, Some(false));
+
+        // `--no-fs --no-terminal` disables both global and per-agent caps.
+        let cli_off =
+            Cli::try_parse_from(["acpc", "--no-fs", "--no-terminal"]).expect("parse no flags");
+        let mut agents = vec![sample_profile("a", Some(FsOptions::all()), Some(true))];
+        let (fs, terminal) = resolve_capabilities(&cli_off, &config, &mut agents);
+        assert_eq!(fs, FsOptions::none());
+        assert!(!terminal);
+        assert_eq!(agents[0].fs, Some(FsOptions::none()));
+        assert_eq!(agents[0].terminal, Some(false));
+
+        // `--no-fs --fs` resolves last-wins (`overrides_with`).
+        let cli_on =
+            Cli::try_parse_from(["acpc", "--no-fs", "--fs", "--no-terminal", "--terminal"])
+                .expect("parse last-wins");
+        let config_off = Config::default();
+        let mut agents = vec![sample_profile("a", Some(FsOptions::none()), Some(false))];
+        let (fs, terminal) = resolve_capabilities(&cli_on, &config_off, &mut agents);
+        assert_eq!(fs, FsOptions::all());
+        assert!(terminal);
+        assert_eq!(agents[0].fs, Some(FsOptions::all()));
+        assert_eq!(agents[0].terminal, Some(true));
+    }
 }

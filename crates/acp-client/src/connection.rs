@@ -8,6 +8,8 @@ use std::time::Duration;
 use agent_client_protocol::Agent;
 use agent_client_protocol::ByteStreams;
 use agent_client_protocol::Client;
+use agent_client_protocol::Handled;
+use agent_client_protocol::UntypedMessage;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::Responder;
@@ -22,9 +24,12 @@ use crate::AgentCaps;
 use crate::AgentCommand;
 use crate::ClientOptions;
 use crate::ConnectError;
+use crate::FsOptions;
+use crate::fs;
 use crate::process::AgentProcess;
 use crate::process::StderrTail;
 use crate::process::spawn_agent;
+use crate::terminal::TerminalManager;
 
 /// How long an agent may take to answer `initialize`. Generous: on first
 /// run, npx downloads and installs the agent before it reads stdin.
@@ -69,6 +74,21 @@ pub enum AgentEvent {
         session_id: acp::SessionId,
         load_id: LoadId,
         result: Result<acp::LoadSessionResponse, AcpError>,
+    },
+    TerminalCreated {
+        session_id: acp::SessionId,
+        terminal_id: acp::TerminalId,
+        command: String,
+    },
+    TerminalOutput {
+        session_id: acp::SessionId,
+        terminal_id: acp::TerminalId,
+        delta: String,
+    },
+    TerminalExited {
+        session_id: acp::SessionId,
+        terminal_id: acp::TerminalId,
+        exit_status: acp::TerminalExitStatus,
     },
     /// The connection ended. No further events follow.
     Exited {
@@ -182,6 +202,7 @@ pub struct AgentConnection {
     caps: AgentCaps,
     command: AgentCommand,
     shared: Arc<Shared>,
+    terminals: Arc<TerminalManager>,
     stderr: StderrTail,
     /// Taken by `shutdown`; dropping it kills the agent's process group.
     process: Mutex<Option<AgentProcess>>,
@@ -199,6 +220,11 @@ impl AgentConnection {
             source,
         })?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let terminals = Arc::new(TerminalManager::new(
+            events_tx.clone(),
+            command.cwd.clone(),
+            command.env_remove.clone(),
+        ));
         let shared = Arc::new(Shared {
             events: events_tx,
             pending: Mutex::new(HashMap::new()),
@@ -209,14 +235,22 @@ impl AgentConnection {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let stderr = spawned.stderr.clone();
         let name = options.name.clone();
+        let fs_opts = options.fs;
+        let terminal_enabled = options.terminal;
 
         let driver_shared = Arc::clone(&shared);
+        let driver_terminals = Arc::clone(&terminals);
         let driver_stderr = stderr.clone();
         tokio::spawn(async move {
             let updates = Arc::clone(&driver_shared);
             let completions = Arc::clone(&driver_shared);
             let permissions = Arc::clone(&driver_shared);
             let elicitations = Arc::clone(&driver_shared);
+            let term_create = Arc::clone(&driver_terminals);
+            let term_output = Arc::clone(&driver_terminals);
+            let term_wait = Arc::clone(&driver_terminals);
+            let term_kill = Arc::clone(&driver_terminals);
+            let term_release = Arc::clone(&driver_terminals);
             let result = Client
                 .v1()
                 .name(name)
@@ -233,6 +267,22 @@ impl AgentConnection {
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |request: UntypedMessage, responder, _cx| {
+                        if is_disabled_client_method(&request.method, fs_opts, terminal_enabled) {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(request.method),
+                            );
+                            return Ok(Handled::Yes);
+                        }
+                        Ok(Handled::No {
+                            message: (request, responder),
+                            retry: false,
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
                     async move |request: acp::RequestPermissionRequest, responder, _cx| {
@@ -264,6 +314,111 @@ impl AgentConnection {
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |request: acp::ReadTextFileRequest, responder, _cx| {
+                        if !fs_opts.read_text_file {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.fs_read_text_file),
+                            );
+                            return Ok(());
+                        }
+                        spawn_rpc(responder, fs::handle_read_text_file(request));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::WriteTextFileRequest, responder, _cx| {
+                        if !fs_opts.write_text_file {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.fs_write_text_file),
+                            );
+                            return Ok(());
+                        }
+                        spawn_rpc(responder, fs::handle_write_text_file(request));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::CreateTerminalRequest, responder, _cx| {
+                        if !terminal_enabled {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.terminal_create),
+                            );
+                            return Ok(());
+                        }
+                        let terminals = Arc::clone(&term_create);
+                        spawn_rpc(responder, async move { terminals.create(request).await });
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::TerminalOutputRequest, responder, _cx| {
+                        if !terminal_enabled {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.terminal_output),
+                            );
+                            return Ok(());
+                        }
+                        let _ = responder.respond_with_result(term_output.output(&request));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::WaitForTerminalExitRequest, responder, _cx| {
+                        if !terminal_enabled {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.terminal_wait_for_exit),
+                            );
+                            return Ok(());
+                        }
+                        let terminals = Arc::clone(&term_wait);
+                        spawn_rpc(
+                            responder,
+                            async move { terminals.wait_for_exit(request).await },
+                        );
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::KillTerminalRequest, responder, _cx| {
+                        if !terminal_enabled {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.terminal_kill),
+                            );
+                            return Ok(());
+                        }
+                        let terminals = Arc::clone(&term_kill);
+                        spawn_rpc(responder, async move { terminals.kill(request).await });
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::ReleaseTerminalRequest, responder, _cx| {
+                        if !terminal_enabled {
+                            let _ = responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found()
+                                    .data(acp::CLIENT_METHOD_NAMES.terminal_release),
+                            );
+                            return Ok(());
+                        }
+                        let terminals = Arc::clone(&term_release);
+                        spawn_rpc(responder, async move { terminals.release(request).await });
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
                     let _ = cx_tx.send(cx.clone());
                     tokio::select! {
@@ -277,6 +432,7 @@ impl AgentConnection {
                 Ok(()) => "agent connection closed".to_string(),
                 Err(err) => format!("agent connection failed: {}", AcpError::from(err)),
             };
+            driver_terminals.shutdown_all().await;
             // Requests the agent left open can no longer be answered.
             let abandoned: Vec<_> = driver_shared.pending().drain().collect();
             for (id, pending) in abandoned {
@@ -337,6 +493,7 @@ impl AgentConnection {
             caps: AgentCaps { init },
             command,
             shared,
+            terminals,
             stderr,
             process: Mutex::new(Some(process)),
             shutdown: Mutex::new(Some(shutdown_tx)),
@@ -560,7 +717,8 @@ impl AgentConnection {
         }
     }
 
-    /// Close stdin, give the agent a moment to exit, then end its group.
+    /// Close stdin, give the agent a moment to exit, then end its group and
+    /// any client-managed terminal process groups.
     pub async fn shutdown(&self) {
         if let Some(shutdown) = self
             .shutdown
@@ -580,7 +738,41 @@ impl AgentConnection {
             // The leader may be gone while its children (npx, node, ...) linger.
             process.terminate(Duration::from_secs(2)).await;
         }
+        self.terminals.shutdown_all().await;
     }
+}
+
+fn is_disabled_client_method(method: &str, fs: FsOptions, terminal: bool) -> bool {
+    let names = acp::CLIENT_METHOD_NAMES;
+    (method == names.fs_read_text_file && !fs.read_text_file)
+        || (method == names.fs_write_text_file && !fs.write_text_file)
+        || (!terminal
+            && [
+                names.terminal_create,
+                names.terminal_output,
+                names.terminal_wait_for_exit,
+                names.terminal_kill,
+                names.terminal_release,
+            ]
+            .contains(&method))
+}
+
+fn spawn_rpc<Res, Fut>(responder: Responder<Res>, fut: Fut)
+where
+    Res: agent_client_protocol::JsonRpcResponse + Send + 'static,
+    Fut: std::future::Future<Output = Result<Res, agent_client_protocol::Error>> + Send + 'static,
+{
+    let cancellation = responder.cancellation();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = cancellation.cancelled() => {
+                let _ = responder.respond_with_error(agent_client_protocol::Error::request_cancelled());
+            }
+            result = fut => {
+                let _ = responder.respond_with_result(result);
+            }
+        }
+    });
 }
 
 fn elicitation_session(request: &acp::CreateElicitationRequest) -> Option<acp::SessionId> {

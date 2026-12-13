@@ -7,6 +7,7 @@ use acp_client::AgentCommand;
 use acp_client::AgentConnection;
 use acp_client::AgentEvent;
 use acp_client::ClientOptions;
+use acp_client::FsOptions;
 use acp_client::schema as acp;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tokio::sync::mpsc;
@@ -21,6 +22,24 @@ pub struct AgentProfile {
     pub slug: String,
     pub name: String,
     pub command: AgentCommand,
+    /// Per-agent `fs/*` capability override (`None` inherits `BridgeOptions::client.fs`).
+    pub fs: Option<FsOptions>,
+    /// Per-agent `terminal/*` capability override (`None` inherits `BridgeOptions::client.terminal`).
+    pub terminal: Option<bool>,
+}
+
+impl AgentProfile {
+    /// Merge this profile's capability overrides onto the base client options.
+    pub fn client_options(&self, base: &ClientOptions) -> ClientOptions {
+        let mut options = base.clone();
+        if let Some(fs) = self.fs {
+            options.fs = fs;
+        }
+        if let Some(terminal) = self.terminal {
+            options.terminal = terminal;
+        }
+        options
+    }
 }
 
 /// An agent connected (and possibly authenticated) before the bridge started.
@@ -235,7 +254,7 @@ pub(crate) fn with_agent(bridge: &mut Bridge, slug: &str, waiter: Waiter) {
             slot.generation += 1;
             let generation = slot.generation;
             slot.state = SlotState::Connecting(vec![waiter]);
-            let client = bridge.agents.client.clone();
+            let client = profile.client_options(&bridge.agents.client);
             let tx = bridge.sender();
             let slug = slug.to_string();
             bridge.spawn(async move {

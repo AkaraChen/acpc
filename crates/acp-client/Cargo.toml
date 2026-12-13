@@ -16,7 +16,7 @@ futures = { workspace = true, features = ["std", "async-await"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = { workspace = true }
 
@@ -25,4 +25,9 @@ libc = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "client_capabilities"
+harness = false

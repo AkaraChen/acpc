@@ -15,6 +15,26 @@ import { withClaudeBgHelpers } from "../src/harness/rules.js";
 import { createSandbox, type Sandbox } from "../src/harness/sandbox.js";
 import { colorValueToRgb, isGreenCell, isRedCell, TuiSession } from "../src/harness/tui-harness.js";
 
+function extractConfirmModal(screen: string): string {
+  const lines = screen.split("\n");
+  const footerIdx = lines.findLastIndex((line) => line.includes("Press enter to confirm or esc to cancel"));
+  if (footerIdx === -1) return "";
+  let startIdx = Math.max(0, footerIdx - 8);
+  for (let i = footerIdx - 1; i >= Math.max(0, footerIdx - 14); i--) {
+    if (/Would you like|Do you want|Approve|Allow/i.test(lines[i])) {
+      startIdx = i;
+      break;
+    }
+  }
+  return lines.slice(startIdx, footerIdx + 1).join("\n");
+}
+
+async function dismissConfirmModal(tui: TuiSession, key: string, prevScreen: string): Promise<void> {
+  const before = extractConfirmModal(prevScreen);
+  tui.writeRaw(key);
+  await tui.waitForScreen((s) => extractConfirmModal(s) !== before, 5_000, "approval modal dismissed or advanced");
+}
+
 function seedScenario1Workspace(wsDir: string): {
   calcPath: string;
   legacyPath: string;
@@ -589,13 +609,13 @@ describe("剧本 1：Bug 排查与多文件重构全闭环", () => {
           if (!verifiedFileModal && txt.includes("helper.ts")) {
             verifiedFileModal = true;
             await tui.captureFrame("s1-claude-approval-modal", "S1", "claude", "S1 Claude 文件权限审批弹窗");
-            tui.writeRaw("y");
+            await dismissConfirmModal(tui, "y", txt);
           } else if (!rejectedBashOnce && txt.includes("CHECK_OK_957")) {
             rejectedBashOnce = true;
             await tui.captureFrame("s1-claude-bash-native-modal", "S1", "claude", "S1 Claude 原生命令选项弹窗");
-            tui.writeRaw("d");
+            await dismissConfirmModal(tui, "d", txt);
           } else {
-            tui.writeRaw("y");
+            await dismissConfirmModal(tui, "y", txt);
           }
         }
         await new Promise((r) => setTimeout(r, 80));
@@ -818,7 +838,7 @@ describe("剧本 1：Bug 排查与多文件重构全闭环", () => {
           break;
         }
         if (txt.includes("Press enter to confirm or esc to cancel")) {
-          tui.writeRaw("y");
+          await dismissConfirmModal(tui, "y", txt);
         }
         await new Promise((r) => setTimeout(r, 80));
       }

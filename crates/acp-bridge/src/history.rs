@@ -736,4 +736,68 @@ mod tests {
                 if matches!(&content[0], codex_app_server_protocol::UserInput::Text { text, .. } if text == "hi there")
         ));
     }
+
+    #[test]
+    fn replay_reconstructs_terminal_meta_output_and_exit_code() {
+        let mut thread = ThreadState::new(
+            "t".into(),
+            "a".into(),
+            "A".into(),
+            records::absolute(std::path::Path::new("/w")).expect("absolute"),
+        );
+        thread.replay = Some(Replay {
+            load_id: None,
+            turns: Vec::new(),
+            current: None,
+            reply: None,
+        });
+        let mut init_meta = acp::Meta::new();
+        init_meta.insert(
+            "terminal_info".into(),
+            serde_json::json!({"terminal_id": "replay_t1"}),
+        );
+        let mut out_meta = acp::Meta::new();
+        out_meta.insert(
+            "terminal_output".into(),
+            serde_json::json!({"terminal_id": "replay_t1", "data": "replayed output\n"}),
+        );
+        out_meta.insert(
+            "terminal_exit".into(),
+            serde_json::json!({"terminal_id": "replay_t1", "exit_code": 7}),
+        );
+
+        for update in [
+            acp::SessionUpdate::UserMessageChunk(text("run it")),
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new("c1", "sh -c fail")
+                    .kind(acp::ToolKind::Execute)
+                    .raw_input(serde_json::json!({"command": "sh -c fail"}))
+                    .meta(init_meta),
+            ),
+            acp::SessionUpdate::ToolCallUpdate(
+                acp::ToolCallUpdate::new(
+                    "c1",
+                    acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Failed),
+                )
+                .meta(out_meta),
+            ),
+        ] {
+            on_replay_update(&mut thread, update);
+        }
+        let mut replay = thread.replay.take().expect("replay");
+        let last = replay.current.take().expect("open turn");
+        replay
+            .turns
+            .push(last.finish(TurnStatus::Completed, None, &mut Vec::new()));
+        assert_eq!(replay.turns.len(), 1);
+        assert!(matches!(
+            &replay.turns[0].items[1].payload,
+            codex_app_server_protocol::ThreadItemPayload::CommandExecution {
+                aggregated_output: Some(out),
+                exit_code: Some(7),
+                status: codex_app_server_protocol::CommandExecutionStatus::Failed,
+                ..
+            } if out == "replayed output\n"
+        ));
+    }
 }

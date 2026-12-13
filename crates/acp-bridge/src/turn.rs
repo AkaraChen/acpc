@@ -50,6 +50,8 @@ struct ToolEntry {
     call: acp::ToolCall,
     started_at_ms: i64,
     emitted_output: String,
+    terminal_id: Option<String>,
+    is_claude_code: bool,
     /// How the call ended, once it has.
     outcome: Option<Outcome>,
     /// `item/started` went out. A file change waits for its diff: the TUI
@@ -57,6 +59,16 @@ struct ToolEntry {
     /// calls wait for their input ([`tool_calls::awaiting_input`]).
     announced: bool,
     finished: bool,
+}
+
+#[derive(Debug, Default)]
+struct TerminalState {
+    output: String,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+    command: Option<String>,
+    saw_output_delta: bool,
+    replaces_on_terminal_output: bool,
 }
 
 /// A tool call a subagent made. claude-agent-acp sends a subagent's calls
@@ -76,6 +88,7 @@ pub(crate) struct TurnBuilder {
     items: Vec<ThreadItem>,
     open_text: Option<OpenText>,
     tools: HashMap<String, ToolEntry>,
+    terminals: HashMap<String, TerminalState>,
     /// Subagent tool calls by call id, in the order they started.
     children: Vec<(String, ChildCall)>,
     next_item: u64,
@@ -104,8 +117,176 @@ impl TurnBuilder {
             items: Vec::new(),
             open_text: None,
             tools: HashMap::new(),
+            terminals: HashMap::new(),
             children: Vec::new(),
             next_item: 1,
+        }
+    }
+
+    fn terminal_snapshot(
+        &self,
+        call: &acp::ToolCall,
+        terminal_id: Option<&str>,
+    ) -> tool_calls::TerminalSnapshot<'_> {
+        let id = terminal_id
+            .map(str::to_string)
+            .or_else(|| tool_calls::terminal_id(call));
+        match id.as_deref().and_then(|id| self.terminals.get(id)) {
+            Some(state) => tool_calls::TerminalSnapshot {
+                output: (!state.output.is_empty()).then_some(state.output.as_str()),
+                exit_code: state.exit_code,
+                command: state.command.as_deref(),
+            },
+            None => tool_calls::TerminalSnapshot::default(),
+        }
+    }
+
+    fn ingest_tool_meta(
+        &mut self,
+        meta: Option<&acp::Meta>,
+        current_id: Option<&str>,
+        is_claude: &mut bool,
+    ) -> Option<String> {
+        let mut tid = current_id.map(str::to_string);
+        let Some(meta) = meta else {
+            return tid;
+        };
+        if meta.contains_key("claudeCode") {
+            *is_claude = true;
+        }
+        let resolve_id = |obj: &serde_json::Value, fallback: &Option<String>| {
+            obj.get("terminal_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .or_else(|| fallback.clone())
+        };
+        if let Some(info) = meta.get("terminal_info")
+            && let Some(id) = resolve_id(info, &tid)
+        {
+            tid = Some(id.clone());
+            let state = self.terminals.entry(id).or_default();
+            if *is_claude {
+                state.replaces_on_terminal_output = true;
+            }
+        }
+        if let Some(delta_obj) = meta.get("terminal_output_delta")
+            && let Some(id) = resolve_id(delta_obj, &tid)
+        {
+            tid = Some(id.clone());
+            let state = self.terminals.entry(id).or_default();
+            state.saw_output_delta = true;
+            state.replaces_on_terminal_output = true;
+            if let Some(data) = delta_obj.get("data").and_then(serde_json::Value::as_str) {
+                state.output.push_str(data);
+            }
+        }
+        if let Some(output_obj) = meta.get("terminal_output")
+            && let Some(id) = resolve_id(output_obj, &tid)
+        {
+            tid = Some(id.clone());
+            let state = self.terminals.entry(id).or_default();
+            if *is_claude {
+                state.replaces_on_terminal_output = true;
+            }
+            if let Some(data) = output_obj.get("data").and_then(serde_json::Value::as_str) {
+                // claude-agent-acp uses `_meta.terminal_output` as a full
+                // snapshot replacement after `terminal_output_delta`, whereas
+                // codex-acp streams incremental chunks in `_meta.terminal_output`.
+                if state.replaces_on_terminal_output || state.saw_output_delta {
+                    state.output = data.to_string();
+                } else {
+                    state.output.push_str(data);
+                }
+            }
+        }
+        if let Some(exit_obj) = meta.get("terminal_exit")
+            && let Some(id) = resolve_id(exit_obj, &tid)
+        {
+            tid = Some(id.clone());
+            let state = self.terminals.entry(id).or_default();
+            if let Some(code) = exit_obj
+                .get("exit_code")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|c| i32::try_from(c).ok())
+            {
+                state.exit_code = Some(code);
+            }
+            if let Some(sig) = exit_obj.get("signal").and_then(serde_json::Value::as_str) {
+                state.signal = Some(sig.to_string());
+            }
+        }
+        if let Some(id) = &tid
+            && *is_claude
+        {
+            self.terminals
+                .entry(id.clone())
+                .or_default()
+                .replaces_on_terminal_output = true;
+        }
+        tid
+    }
+
+    pub(crate) fn on_terminal_created(&mut self, terminal_id: &acp::TerminalId, command: String) {
+        let state = self.terminals.entry(terminal_id.to_string()).or_default();
+        if !command.is_empty() {
+            state.command = Some(command);
+        }
+    }
+
+    pub(crate) fn on_terminal_output(
+        &mut self,
+        terminal_id: &acp::TerminalId,
+        delta: &str,
+        emit: &mut Emit,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let tid = terminal_id.to_string();
+        self.terminals
+            .entry(tid.clone())
+            .or_default()
+            .output
+            .push_str(delta);
+        let keys: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.finished && entry.terminal_id.as_deref() == Some(tid.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            let index = self.tools[&key].index;
+            if let Some(payload) = self.running_payload(&key) {
+                self.items[index].payload = payload;
+            }
+            self.announce(&key, emit);
+            if self
+                .tools
+                .get(&key)
+                .is_some_and(|entry| entry.kind == ItemKind::Command)
+            {
+                self.emit_output(&key, emit);
+            }
+        }
+    }
+
+    pub(crate) fn on_terminal_exited(
+        &mut self,
+        terminal_id: &acp::TerminalId,
+        exit_status: &acp::TerminalExitStatus,
+    ) {
+        let state = self.terminals.entry(terminal_id.to_string()).or_default();
+        if let Some(code) = exit_status
+            .exit_code
+            .and_then(|code| i32::try_from(code).ok())
+        {
+            state.exit_code = Some(code);
+        }
+        if let Some(signal) = &exit_status.signal {
+            state.signal = Some(signal.clone());
         }
     }
 
@@ -261,6 +442,7 @@ impl TurnBuilder {
     fn running_payload(&self, key: &str) -> Option<ThreadItemPayload> {
         let entry = self.tools.get(key)?;
         let item_id = item_id(&self.items[entry.index].payload).to_string();
+        let terminal = self.terminal_snapshot(&entry.call, entry.terminal_id.as_deref());
         let mut payload = tool_calls::payload(
             &item_id,
             entry.kind,
@@ -268,6 +450,7 @@ impl TurnBuilder {
             Outcome::Running,
             &self.cwd,
             None,
+            terminal,
         );
         if let (Some(progress), ThreadItemPayload::DynamicToolCall { content_items, .. }) =
             (self.progress(key), &mut payload)
@@ -447,6 +630,7 @@ impl TurnBuilder {
             outcome.unwrap_or(Outcome::Running),
             &self.cwd,
             None,
+            tool_calls::TerminalSnapshot::default(),
         );
         let changed = match (&self.items[index].payload, &payload) {
             (
@@ -504,25 +688,49 @@ impl TurnBuilder {
                 .locations(call.locations.clone())
                 .raw_input(call.raw_input.clone())
                 .raw_output(call.raw_output.clone());
-            self.tool_call_update(acp::ToolCallUpdate::new(call.tool_call_id, fields), emit);
+            self.tool_call_update(
+                acp::ToolCallUpdate::new(call.tool_call_id, fields).meta(call.meta),
+                emit,
+            );
             return;
         }
         self.close_text(emit);
+        let mut is_claude_code = call
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.contains_key("claudeCode"));
+        let initial_tid = tool_calls::terminal_id(&call);
+        let terminal_id = self.ingest_tool_meta(
+            call.meta.as_ref(),
+            initial_tid.as_deref(),
+            &mut is_claude_code,
+        );
         let kind = tool_calls::classify(&call);
         let id = self.next_item_id();
         let now = records::now_ms();
-        let payload = tool_calls::payload(&id, kind, &call, Outcome::Running, &self.cwd, None);
+        let terminal = self.terminal_snapshot(&call, terminal_id.as_deref());
+        let has_terminal_out = terminal.output.is_some();
+        let payload = tool_calls::payload(
+            &id,
+            kind,
+            &call,
+            Outcome::Running,
+            &self.cwd,
+            None,
+            terminal,
+        );
         self.items.push(records::item(payload, now));
         let index = self.items.len() - 1;
         // Agents announce an edit before its diff is known (claude-agent-acp
         // sends "Edit" with no content while the input streams), so a file
         // change starts at its permission request or when it finishes.
         // Other calls start once their input is known.
-        let announced = kind != ItemKind::FileChange && !tool_calls::awaiting_input(&call);
+        let awaiting = !has_terminal_out && tool_calls::awaiting_input(&call);
+        let announced = kind != ItemKind::FileChange && !awaiting;
         if announced {
             self.started(index, emit);
         }
-        let output = tool_calls::output_text(&call);
+        let has_output = has_terminal_out || !tool_calls::output_text(&call).is_empty();
         let finished = tool_calls::outcome(&call) != Outcome::Running;
         self.tools.insert(
             key.clone(),
@@ -532,12 +740,14 @@ impl TurnBuilder {
                 call,
                 started_at_ms: now,
                 emitted_output: String::new(),
+                terminal_id,
+                is_claude_code,
                 outcome: None,
                 announced,
                 finished: false,
             },
         );
-        if kind == ItemKind::Command && !output.is_empty() {
+        if kind == ItemKind::Command && has_output {
             self.emit_output(&key, emit);
         }
         if finished {
@@ -557,32 +767,58 @@ impl TurnBuilder {
             }
             return;
         }
-        let Some(entry) = self.tools.get_mut(&key) else {
-            // An update for an unannounced call: start it from what we know.
-            let call = tool_calls::from_update(&update);
-            self.tool_call(call, emit);
-            return;
-        };
-        if entry.finished {
-            // claude-agent-acp sends the final diff of an edit from a hook
-            // that can run after the call completed; keep the item current.
-            if entry.kind == ItemKind::FileChange && update.fields.content.is_some() {
-                let outcome = entry.outcome;
-                let mut fields = update.fields;
-                fields.status = None;
-                tool_calls::apply_update(&mut entry.call, fields);
-                self.refresh_file_change(&key, outcome, emit);
+        let (mut is_claude, prev_tid, call_tid) = {
+            let Some(entry) = self.tools.get_mut(&key) else {
+                // An update for an unannounced call: start it from what we know.
+                let call = tool_calls::from_update(&update);
+                self.tool_call(call, emit);
+                return;
+            };
+            if entry.finished {
+                // claude-agent-acp sends the final diff of an edit from a hook
+                // that can run after the call completed; keep the item current.
+                if entry.kind == ItemKind::FileChange && update.fields.content.is_some() {
+                    let outcome = entry.outcome;
+                    let mut fields = update.fields;
+                    fields.status = None;
+                    tool_calls::apply_update(&mut entry.call, fields);
+                    self.refresh_file_change(&key, outcome, emit);
+                }
+                return;
             }
-            return;
-        }
-        tool_calls::apply_update(&mut entry.call, update.fields);
-        if !entry.announced && entry.kind != ItemKind::FileChange {
-            // Nothing was drawn yet, so the item can follow the input (a
-            // read gains the locations that make it part of "Explored").
-            entry.kind = tool_calls::classify(&entry.call);
-        }
-        let kind = entry.kind;
-        let finished = tool_calls::outcome(&entry.call) != Outcome::Running;
+            tool_calls::apply_update(&mut entry.call, update.fields);
+            if !entry.announced && entry.kind != ItemKind::FileChange {
+                // Nothing was drawn yet, so the item can follow the input (a
+                // read gains the locations that make it part of "Explored").
+                entry.kind = tool_calls::classify(&entry.call);
+            }
+            (
+                entry.is_claude_code,
+                entry.terminal_id.clone(),
+                tool_calls::terminal_id(&entry.call),
+            )
+        };
+        let merged_tid = self.ingest_tool_meta(
+            update.meta.as_ref(),
+            prev_tid.as_deref().or(call_tid.as_deref()),
+            &mut is_claude,
+        );
+        let (kind, finished) = {
+            let Some(entry) = self.tools.get_mut(&key) else {
+                return;
+            };
+            entry.is_claude_code = is_claude;
+            if merged_tid.is_some() {
+                entry.terminal_id = merged_tid;
+            }
+            if !entry.announced && entry.kind != ItemKind::FileChange {
+                entry.kind = tool_calls::classify(&entry.call);
+            }
+            (
+                entry.kind,
+                tool_calls::outcome(&entry.call) != Outcome::Running,
+            )
+        };
         match kind {
             ItemKind::Command | ItemKind::Read | ItemKind::Dynamic => {
                 // Keep the stored item current (an approval prompt shows it).
@@ -590,7 +826,8 @@ impl TurnBuilder {
                 if let Some(payload) = self.running_payload(&key) {
                     self.items[index].payload = payload;
                 }
-                if !tool_calls::awaiting_input(&self.tools[&key].call) {
+                let has_output = !self.current_output(&key).is_empty();
+                if has_output || !tool_calls::awaiting_input(&self.tools[&key].call) {
                     self.announce(&key, emit);
                 }
                 if kind == ItemKind::Command {
@@ -604,7 +841,19 @@ impl TurnBuilder {
         }
     }
 
+    fn current_output(&self, key: &str) -> String {
+        let Some(entry) = self.tools.get(key) else {
+            return String::new();
+        };
+        let snap = self.terminal_snapshot(&entry.call, entry.terminal_id.as_deref());
+        match snap.output {
+            Some(text) if !text.is_empty() => text.to_string(),
+            _ => tool_calls::output_text(&entry.call),
+        }
+    }
+
     fn emit_output(&mut self, key: &str, emit: &mut Emit) {
+        let output = self.current_output(key);
         let Some(entry) = self.tools.get_mut(key) else {
             return;
         };
@@ -612,13 +861,20 @@ impl TurnBuilder {
             // The output goes out with the item once it starts.
             return;
         }
-        let output = tool_calls::output_text(&entry.call);
         let delta = match output.strip_prefix(entry.emitted_output.as_str()) {
-            Some(delta) => delta.to_string(),
+            Some(delta) => {
+                let delta = delta.to_string();
+                entry.emitted_output = output;
+                delta
+            }
+            // A final snapshot may trim a trailing newline already streamed.
+            None if entry.emitted_output.starts_with(output.as_str()) => String::new(),
             // Output was rewritten; the completed item carries the full text.
-            None => String::new(),
+            None => {
+                entry.emitted_output = output;
+                String::new()
+            }
         };
-        entry.emitted_output = output;
         if delta.is_empty() {
             return;
         }
@@ -655,12 +911,13 @@ impl TurnBuilder {
             }
             self.announce(key, emit);
         }
-        let Some(entry) = self.tools.get_mut(key) else {
+        let Some(entry) = self.tools.get(key) else {
             return;
         };
         let duration = records::now_ms().saturating_sub(entry.started_at_ms);
         let index = entry.index;
         let item_id = item_id(&self.items[index].payload).to_string();
+        let terminal = self.terminal_snapshot(&entry.call, entry.terminal_id.as_deref());
         self.items[index].payload = tool_calls::payload(
             &item_id,
             entry.kind,
@@ -668,6 +925,7 @@ impl TurnBuilder {
             outcome,
             &self.cwd,
             Some(duration),
+            terminal,
         );
         self.completed(index, emit);
     }
@@ -739,6 +997,8 @@ impl TurnBuilder {
                 call: acp::ToolCall::new("compaction", "Compaction"),
                 started_at_ms: records::now_ms(),
                 emitted_output: String::new(),
+                terminal_id: None,
+                is_claude_code: false,
                 outcome: None,
                 announced: true,
                 finished,
@@ -1201,6 +1461,189 @@ mod tests {
             &started_payloads(&emit)[..],
             [ThreadItemPayload::CommandExecution { command_actions, .. }]
                 if matches!(command_actions[..], [codex_app_server_protocol::CommandAction::Read { .. }])
+        ));
+    }
+
+    #[test]
+    fn claude_meta_terminal_delta_and_snapshot_replace_without_duplication() {
+        let mut turn = builder();
+        let mut emit = Vec::new();
+        let claude_meta = |extra: Vec<(&str, serde_json::Value)>| {
+            let mut map = acp::Meta::new();
+            map.insert("claudeCode".into(), serde_json::json!({"toolName": "Bash"}));
+            for (k, v) in extra {
+                map.insert(k.to_string(), v);
+            }
+            map
+        };
+
+        turn.tool_call(
+            acp::ToolCall::new("b1", "echo stream")
+                .kind(acp::ToolKind::Execute)
+                .raw_input(serde_json::json!({"command": "echo stream"}))
+                .meta(claude_meta(vec![(
+                    "terminal_info",
+                    serde_json::json!({"terminal_id": "bash_1"}),
+                )])),
+            &mut emit,
+        );
+        turn.tool_call_update(
+            acp::ToolCallUpdate::new("b1", acp::ToolCallUpdateFields::new()).meta(claude_meta(
+                vec![(
+                    "terminal_output_delta",
+                    serde_json::json!({"terminal_id": "bash_1", "data": "line1\nline2\n"}),
+                )],
+            )),
+            &mut emit,
+        );
+        // Final snapshot from `withStreamedTerminal` trims the trailing newline and must replace without re-emitting.
+        turn.tool_call_update(
+            acp::ToolCallUpdate::new(
+                "b1",
+                acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed),
+            )
+            .meta(claude_meta(vec![
+                (
+                    "terminal_output",
+                    serde_json::json!({"terminal_id": "bash_1", "data": "line1\nline2"}),
+                ),
+                (
+                    "terminal_exit",
+                    serde_json::json!({"terminal_id": "bash_1", "exit_code": 0}),
+                ),
+            ])),
+            &mut emit,
+        );
+
+        let deltas: Vec<&str> = emit
+            .iter()
+            .filter_map(|n| match n {
+                ServerNotification::CommandExecutionOutputDelta(d) => Some(d.delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["line1\nline2\n"]);
+        assert!(matches!(
+            turn.item_payload("t1-1"),
+            Some(ThreadItemPayload::CommandExecution {
+                aggregated_output: Some(out),
+                exit_code: Some(0),
+                ..
+            }) if out == "line1\nline2"
+        ));
+    }
+
+    #[test]
+    fn codex_meta_terminal_output_appends_chunks_and_sets_exit_code() {
+        let mut turn = builder();
+        let mut emit = Vec::new();
+        let meta = |pairs: Vec<(&str, serde_json::Value)>| {
+            let mut map = acp::Meta::new();
+            for (k, v) in pairs {
+                map.insert(k.to_string(), v);
+            }
+            map
+        };
+
+        turn.tool_call(
+            acp::ToolCall::new("x1", "run failing")
+                .kind(acp::ToolKind::Execute)
+                .raw_input(serde_json::json!({"command": "run failing"}))
+                .meta(meta(vec![(
+                    "terminal_info",
+                    serde_json::json!({"terminal_id": "codex_1"}),
+                )])),
+            &mut emit,
+        );
+        turn.tool_call_update(
+            acp::ToolCallUpdate::new("x1", acp::ToolCallUpdateFields::new()).meta(meta(vec![(
+                "terminal_output",
+                serde_json::json!({"terminal_id": "codex_1", "data": "chunk-a\n"}),
+            )])),
+            &mut emit,
+        );
+        turn.tool_call_update(
+            acp::ToolCallUpdate::new("x1", acp::ToolCallUpdateFields::new()).meta(meta(vec![(
+                "terminal_output",
+                serde_json::json!({"terminal_id": "codex_1", "data": "stderr-7\n"}),
+            )])),
+            &mut emit,
+        );
+        turn.tool_call_update(
+            acp::ToolCallUpdate::new(
+                "x1",
+                acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Failed),
+            )
+            .meta(meta(vec![(
+                "terminal_exit",
+                serde_json::json!({"terminal_id": "codex_1", "exit_code": 7}),
+            )])),
+            &mut emit,
+        );
+
+        let deltas: Vec<&str> = emit
+            .iter()
+            .filter_map(|n| match n {
+                ServerNotification::CommandExecutionOutputDelta(d) => Some(d.delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["chunk-a\n", "stderr-7\n"]);
+        assert!(matches!(
+            turn.item_payload("t1-1"),
+            Some(ThreadItemPayload::CommandExecution {
+                aggregated_output: Some(out),
+                exit_code: Some(7),
+                status: codex_app_server_protocol::CommandExecutionStatus::Failed,
+                ..
+            }) if out == "chunk-a\nstderr-7\n"
+        ));
+    }
+
+    #[test]
+    fn tool_call_terminal_content_streams_live_events_and_survives_empty_update() {
+        let mut turn = builder();
+        let mut emit = Vec::new();
+        let tid = acp::TerminalId::new("term_9");
+        turn.on_terminal_created(&tid, "node script.js".to_string());
+        turn.tool_call(
+            acp::ToolCall::new("t1", "")
+                .kind(acp::ToolKind::Execute)
+                .content(vec![acp::ToolCallContent::Terminal(acp::Terminal::new(
+                    tid.clone(),
+                ))]),
+            &mut emit,
+        );
+        turn.on_terminal_output(&tid, "part1\n", &mut emit);
+        turn.on_terminal_output(&tid, "part2\n", &mut emit);
+        turn.on_terminal_exited(&tid, &acp::TerminalExitStatus::new().exit_code(5));
+        // Updating with empty content vec must still keep ToolCallContent::Terminal association.
+        turn.tool_call_update(
+            acp::ToolCallUpdate::new(
+                "t1",
+                acp::ToolCallUpdateFields::new()
+                    .content(Vec::new())
+                    .status(acp::ToolCallStatus::Failed),
+            ),
+            &mut emit,
+        );
+
+        let deltas: Vec<&str> = emit
+            .iter()
+            .filter_map(|n| match n {
+                ServerNotification::CommandExecutionOutputDelta(d) => Some(d.delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["part1\n", "part2\n"]);
+        assert!(matches!(
+            turn.item_payload("t1-1"),
+            Some(ThreadItemPayload::CommandExecution {
+                command,
+                aggregated_output: Some(out),
+                exit_code: Some(5),
+                ..
+            }) if command == "node script.js" && out == "part1\npart2\n"
         ));
     }
 }
