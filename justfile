@@ -41,3 +41,8 @@ lock:
 
 run *args:
     {{root}}/target/debug/acpc {{args}}
+
+# Run full real-CLI E2E suite (Claude Code + Codex + vercel-labs/emulate).
+e2e *args:
+    cd {{codex_rs}} && {{cargo}} build -p acpc
+    cd {{root}}/e2e && npm test -- {{args}}

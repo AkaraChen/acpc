@@ -72,6 +72,9 @@ pub struct HarnessConfig {
     pub terminal_auth: bool,
     /// The bridge approves permission requests itself (`--yolo`).
     pub yolo: bool,
+    /// Connect the initial agent and prepare its startup session before
+    /// starting the bridge, matching `acpc`'s interactive TUI startup.
+    pub prepare_initial_session: bool,
 }
 
 impl Default for HarnessConfig {
@@ -82,6 +85,7 @@ impl Default for HarnessConfig {
             agent_scenarios: Vec::new(),
             terminal_auth: false,
             yolo: false,
+            prepare_initial_session: false,
         }
     }
 }
@@ -143,12 +147,33 @@ impl Harness {
             yolo: config.yolo,
         };
         let resumable = Arc::clone(&options.resumable);
+        let initial = if config.prepare_initial_session {
+            let profile = &options.agents[0];
+            let (connection, events) =
+                acp_client::AgentConnection::connect(profile.command.clone(), &options.client)
+                    .await
+                    .expect("connect initial mock agent");
+            let session = connection
+                .new_session(acp_client::schema::NewSessionRequest::new(
+                    options.default_cwd.as_path().to_path_buf(),
+                ))
+                .await
+                .expect("prepare initial session");
+            Some(acp_bridge::ConnectedAgent {
+                slug: profile.slug.clone(),
+                connection,
+                events,
+                prepared_session: Some((options.default_cwd.clone(), session)),
+            })
+        } else {
+            None
+        };
         let (tx, events) = mpsc::channel(128);
         let shutdown = CancellationToken::new();
         acp_bridge::start(
             options,
             BridgeTransport::Channel(events),
-            None,
+            initial,
             shutdown.clone(),
         )
         .await

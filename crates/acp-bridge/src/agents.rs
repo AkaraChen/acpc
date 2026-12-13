@@ -143,6 +143,14 @@ impl Agents {
         }
     }
 
+    /// Options discovered on a prepared startup session for `slug`.
+    pub(crate) fn prepared_options(&self, slug: &str) -> Option<&[acp::SessionConfigOption]> {
+        self.prepared
+            .as_ref()
+            .filter(|(prepared_slug, _, _)| prepared_slug == slug)
+            .and_then(|(_, _, session)| session.config_options.as_deref())
+    }
+
     /// The session created before startup, if it matches this request.
     pub(crate) fn take_prepared(
         &mut self,
