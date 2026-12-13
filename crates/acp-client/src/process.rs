@@ -217,14 +217,14 @@ impl Drop for AgentProcess {
     }
 }
 
-enum Signal {
+pub(crate) enum Signal {
     Probe,
     Term,
     Kill,
 }
 
 /// Returns whether the group exists (and may be signalled).
-fn signal_group(pgid: i32, signal: Signal) -> bool {
+pub(crate) fn signal_group(pgid: i32, signal: Signal) -> bool {
     #[cfg(unix)]
     {
         let signal = match signal {

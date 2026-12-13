@@ -65,7 +65,8 @@ pub async fn connect_with_auth(
 
 /// [`AgentConnection::connect`], saying so when the agent is slow to start.
 async fn connect(profile: &AgentProfile, client: &ClientOptions) -> Result<Pair, ConnectError> {
-    let connecting = AgentConnection::connect(profile.command.clone(), client);
+    let options = profile.client_options(client);
+    let connecting = AgentConnection::connect(profile.command.clone(), &options);
     tokio::pin!(connecting);
     tokio::select! {
         result = &mut connecting => return result,

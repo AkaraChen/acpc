@@ -92,6 +92,7 @@ const scenarioTitles = [
   { id: "S8", key: "剧本 8", name: "CLI 子命令矩阵与登录鉴权" },
   { id: "S9", key: "剧本 9", name: "ACP 会话标题协议、TUI /rename 与全界面标题展示" },
   { id: "S10", key: "剧本 10", name: "ACP speed 配置分类、TUI 原生 /fast 开关与带 fast 名模型直选" },
+  { id: "S11", key: "剧本 11", name: "可开关 fs/* 与 terminal/* 客户端能力（OFF vs ON 双边验证）" },
 ];
 
 const evidenceRowsHtml = evidence

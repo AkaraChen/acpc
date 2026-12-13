@@ -252,6 +252,51 @@ pub(crate) fn on_agent_event(bridge: &mut Bridge, agent: &str, event: AgentEvent
             load_id,
             result,
         } => crate::history::on_load_finished(bridge, agent, &session_id, load_id, result),
+        AgentEvent::TerminalCreated {
+            session_id,
+            terminal_id,
+            command,
+        } => {
+            if let Some(active) = bridge
+                .threads
+                .by_session_mut(agent, &session_id)
+                .and_then(|thread| thread.active.as_mut())
+            {
+                active.builder.on_terminal_created(&terminal_id, command);
+            }
+        }
+        AgentEvent::TerminalOutput {
+            session_id,
+            terminal_id,
+            delta,
+        } => {
+            let mut emit = Vec::new();
+            if let Some(active) = bridge
+                .threads
+                .by_session_mut(agent, &session_id)
+                .and_then(|thread| thread.active.as_mut())
+            {
+                active
+                    .builder
+                    .on_terminal_output(&terminal_id, &delta, &mut emit);
+            }
+            emit_all(bridge, emit);
+        }
+        AgentEvent::TerminalExited {
+            session_id,
+            terminal_id,
+            exit_status,
+        } => {
+            if let Some(active) = bridge
+                .threads
+                .by_session_mut(agent, &session_id)
+                .and_then(|thread| thread.active.as_mut())
+            {
+                active
+                    .builder
+                    .on_terminal_exited(&terminal_id, &exit_status);
+            }
+        }
         AgentEvent::Exited { .. } => {}
     }
 }

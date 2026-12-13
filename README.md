@@ -111,6 +111,8 @@ Everything `add` writes can also be edited by hand:
 ```toml
 agent = "claude"                         # default agent
 # yolo = true                            # approve permission requests without asking (like --yolo)
+# fs = true                              # or { read_text_file = true, write_text_file = true }
+# terminal = true                        # advertise terminal/* and _meta.terminal_output*
 
 [[agents]]
 slug = "claude"
@@ -120,6 +122,8 @@ args = ["-y", "@agentclientprotocol/claude-agent-acp@latest"]
 # env = { SOME_VAR = "value" }
 # default_model = "opus"                       # forced at spawn through:
 # model_override = { env = "ANTHROPIC_MODEL" } # or { arg = "--model" }
+# fs = true                                    # per-agent fs/* override
+# terminal = true                              # per-agent terminal/* override
 
 # MCP servers passed to every session
 # [[mcp_servers]]
@@ -135,6 +139,7 @@ acpc                     # new session with the default agent
 acpc -a gemini "prompt"  # pick an agent, optionally with a first prompt
 acpc -C ~/src/project    # working directory for the session
 acpc --yolo              # approve the agent's permission requests without asking
+acpc --fs --terminal     # enable client fs/* and terminal/* (use --no-fs / --no-terminal to override config.toml)
 acpc resume [-a AGENT] [ID|--last]  # reopen a session (agents with session/list + load/resume)
 acpc login               # sign in with the agent's ACP method, then exit
 acpc app-server          # headless: the Codex app-server protocol on stdio
@@ -213,8 +218,10 @@ The TUI changes stay small and switched off unless acpc enables them:
 
 acpc is a client for ACP v1 and nothing more:
 
-- It doesn't advertise the optional `fs/*` and `terminal/*` client
-  capabilities, so agents use their own file system and shell.
+- By default `fs/*` and `terminal/*` client capabilities stay off so agents use
+  their own file system and shell; opt in globally or per agent in `config.toml`
+  (`fs`, `terminal`) or via `--fs` / `--terminal` (`--no-fs` / `--no-terminal` to
+  override).
 - After an agent restarts (a crash, or a terminal sign-in), reopen its earlier
   sessions with `/resume`.
 - Codex's own features that only make sense with Codex are hidden: cloud,

@@ -3,6 +3,8 @@
 //! ```toml
 //! agent = "claude"                     # default agent slug
 //! yolo = false                         # true: approve agent permission requests without asking
+//! # fs = false                         # true | false | { read_text_file = true, write_text_file = true }
+//! # terminal = false                   # true: advertise terminal/* and _meta.terminal_output*
 //!
 //! [[agents]]
 //! slug = "claude"
@@ -12,6 +14,8 @@
 //! env = { SOME_VAR = "value" }
 //! default_model = "opus"
 //! model_override = { env = "ANTHROPIC_MODEL" }   # or { arg = "--model" }
+//! # fs = true                          # optional per-agent override
+//! # terminal = true                    # optional per-agent override
 //!
 //! [[mcp_servers]]
 //! name = "files"
@@ -31,6 +35,40 @@ use anyhow::Context;
 use anyhow::bail;
 use serde::Deserialize;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsDetailedConfig {
+    #[serde(default)]
+    pub read_text_file: bool,
+    #[serde(default)]
+    pub write_text_file: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum FsConfig {
+    Bool(bool),
+    Detailed(FsDetailedConfig),
+}
+
+impl Default for FsConfig {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+impl From<FsConfig> for acp_client::FsOptions {
+    fn from(config: FsConfig) -> Self {
+        match config {
+            FsConfig::Bool(enabled) => Self::from(enabled),
+            FsConfig::Detailed(detailed) => Self {
+                read_text_file: detailed.read_text_file,
+                write_text_file: detailed.write_text_file,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -39,6 +77,12 @@ pub struct Config {
     /// Approve every agent permission request without asking (`--yolo`).
     #[serde(default)]
     pub yolo: bool,
+    /// Enable client `fs/*` capabilities globally unless overridden per agent or by CLI flags.
+    #[serde(default)]
+    pub fs: FsConfig,
+    /// Enable client `terminal/*` and `_meta.terminal_output*` globally unless overridden.
+    #[serde(default)]
+    pub terminal: bool,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
     #[serde(default)]
@@ -58,6 +102,10 @@ pub struct AgentConfig {
     /// Model forced at spawn through `model_override`.
     pub default_model: Option<String>,
     pub model_override: Option<ModelOverride>,
+    /// Per-agent `fs/*` capability override.
+    pub fs: Option<FsConfig>,
+    /// Per-agent `terminal/*` capability override.
+    pub terminal: Option<bool>,
 }
 
 /// The out-of-band channel an agent reads a forced model id from.
@@ -251,6 +299,8 @@ impl AgentConfig {
             slug: self.slug.clone(),
             name: self.name.clone().unwrap_or_else(|| self.slug.clone()),
             command,
+            fs: self.fs.map(acp_client::FsOptions::from),
+            terminal: self.terminal,
         }
     }
 }
@@ -443,5 +493,50 @@ command = "/opt/server"
             err.contains(&path.display().to_string()) && err.contains("`data`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn fs_and_terminal_capabilities_default_off_and_support_granular_overrides() {
+        let default_cfg: Config = toml::from_str("").expect("empty config");
+        assert_eq!(default_cfg.fs, FsConfig::Bool(false));
+        assert!(!default_cfg.terminal);
+
+        let parsed: Config = toml::from_str(
+            r#"
+agent = "claude"
+fs = true
+terminal = true
+
+[[agents]]
+slug = "claude"
+command = "claude-acp"
+
+[[agents]]
+slug = "codex"
+command = "codex-acp"
+fs = { read_text_file = true, write_text_file = false }
+terminal = false
+"#,
+        )
+        .expect("cap config");
+        assert_eq!(parsed.fs, FsConfig::Bool(true));
+        assert!(parsed.terminal);
+
+        let restore = EnvRestore::default();
+        let profiles: Vec<_> = parsed
+            .agents
+            .iter()
+            .map(|agent| agent.to_profile(&restore))
+            .collect();
+        assert_eq!(profiles[0].fs, None);
+        assert_eq!(profiles[0].terminal, None);
+        assert_eq!(
+            profiles[1].fs,
+            Some(acp_client::FsOptions {
+                read_text_file: true,
+                write_text_file: false,
+            })
+        );
+        assert_eq!(profiles[1].terminal, Some(false));
     }
 }

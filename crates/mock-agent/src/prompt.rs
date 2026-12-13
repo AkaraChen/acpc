@@ -83,6 +83,10 @@ fn start(agent: &MockAgent, request: &acp::PromptRequest) -> Result<TurnPlan, Er
             ("prompt", text.clone()),
             ("session_id", request.session_id.to_string()),
             ("cwd", session.record.cwd.display().to_string()),
+            (
+                "client_caps",
+                serde_json::to_string(client).unwrap_or_default(),
+            ),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
