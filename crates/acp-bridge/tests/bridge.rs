@@ -1779,3 +1779,352 @@ async fn rename_slash_command_filtered_only_when_agent_supports_set_title() {
     };
     assert_eq!(unfiltered_names, vec!["rename", "review"]);
 }
+
+#[tokio::test]
+async fn boolean_speed_maps_to_fast_service_tier_persists_and_dedupes_options() {
+    let scenario = json!({
+        "config_options": [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "opus",
+                "options": [
+                    {"value": "opus", "name": "Opus"},
+                    {"value": "claude-sonnet-4-6-fast", "name": "Sonnet 4.6 (claude-sonnet-4-6-fast)"}
+                ]
+            },
+            {
+                "id": "fast",
+                "name": "Fast mode",
+                "description": "Faster responses on supported models",
+                "category": "speed",
+                "type": "boolean",
+                "currentValue": false
+            },
+            {
+                "id": "auto_approve",
+                "name": "Auto-approve",
+                "type": "boolean",
+                "currentValue": false
+            }
+        ],
+        "commands": [
+            {"name": "fast", "description": "Agent /fast command"},
+            {"name": "cost", "description": "Show cost"}
+        ]
+    });
+    let mut harness = Harness::start(HarnessConfig {
+        agents: vec![
+            ("mock".to_string(), "Mock".to_string()),
+            ("plain".to_string(), "Plain".to_string()),
+        ],
+        agent_scenarios: vec![
+            ("mock".to_string(), scenario),
+            ("plain".to_string(), scenario_with_models()),
+        ],
+        ..HarnessConfig::default()
+    })
+    .await;
+
+    let started = harness
+        .request("thread/start", json!({}))
+        .await
+        .expect("thread/start");
+    let thread_id = started["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    assert_eq!(started["serviceTier"], Value::Null);
+
+    // /options hides `fast` (mapped to native serviceTiers), while keeping `auto_approve`.
+    let config_note = harness.next("acpc/sessionConfig/updated").await;
+    let option_ids: Vec<&str> = config_note["params"]["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .filter_map(|opt| opt["id"].as_str())
+        .collect();
+    assert_eq!(option_ids, vec!["auto_approve"]);
+
+    // Same-named `/fast` agent command is filtered so TUI native `/fast` is not shadowed.
+    loop {
+        let cmds = harness.next("acpc/availableCommands/updated").await;
+        let names: Vec<&str> = cmds["params"]["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .filter_map(|cmd| cmd["name"].as_str())
+            .collect();
+        if !names.is_empty() {
+            assert_eq!(names, vec!["cost"]);
+            break;
+        }
+    }
+
+    // model/list includes Fast tier AND preserves fast-named models unchanged.
+    let models = harness
+        .request("model/list", json!({}))
+        .await
+        .expect("model/list");
+    let data = models["data"].as_array().expect("models");
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["id"], "claude-sonnet-4-6-fast");
+    assert_eq!(
+        data[0]["serviceTiers"],
+        json!([{
+            "id": "fast",
+            "name": "Fast",
+            "description": "Faster responses on supported models"
+        }])
+    );
+
+    // Toggle on via thread/settings/update.
+    harness
+        .request(
+            "thread/settings/update",
+            json!({"threadId": thread_id, "serviceTier": "fast"}),
+        )
+        .await
+        .expect("enable fast");
+    let updated = harness.next("thread/settings/updated").await;
+    assert_eq!(updated["params"]["threadSettings"]["serviceTier"], "fast");
+
+    // Toggle off via turn/start ("default").
+    let turn = harness
+        .request(
+            "turn/start",
+            json!({
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": "hello"}],
+                "serviceTier": "default"
+            }),
+        )
+        .await
+        .expect("turn/start default");
+    assert_eq!(turn["turn"]["status"], "inProgress");
+    let cleared = harness.next("thread/settings/updated").await;
+    assert_eq!(
+        cleared["params"]["threadSettings"]["serviceTier"],
+        Value::Null
+    );
+    harness.next("turn/completed").await;
+
+    // Persist service_tier = "fast" via config/batchWrite: applied to new supported thread,
+    // gracefully ignored on agent without `speed`.
+    harness
+        .request(
+            "config/batchWrite",
+            json!({"edits": [{"keyPath": "service_tier", "value": "fast", "mergeStrategy": "replace"}]}),
+        )
+        .await
+        .expect("config/batchWrite");
+
+    let second = harness
+        .request("thread/start", json!({}))
+        .await
+        .expect("second thread/start");
+    assert_eq!(second["serviceTier"], "fast");
+
+    let plain_started = harness
+        .request("thread/start", json!({"config": {"acpc.agent": "plain"}}))
+        .await
+        .expect("plain thread/start");
+    assert_eq!(plain_started["serviceTier"], Value::Null);
+}
+
+#[tokio::test]
+async fn three_tier_select_speed_switches_between_fast_ultrafast_and_default() {
+    let scenario = json!({
+        "config_options": [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "opus",
+                "options": [{"value": "opus", "name": "Opus"}]
+            },
+            {
+                "id": "speed",
+                "name": "Speed",
+                "category": "speed",
+                "type": "select",
+                "currentValue": "standard",
+                "options": [
+                    {"value": "standard", "name": "Standard"},
+                    {"value": "fast", "name": "Fast", "description": "2x faster"},
+                    {"value": "ultrafast", "name": "Ultrafast", "description": "Max throughput"}
+                ]
+            }
+        ]
+    });
+    let mut harness = Harness::start(HarnessConfig {
+        scenario: Some(scenario),
+        ..HarnessConfig::default()
+    })
+    .await;
+
+    let started = harness
+        .request("thread/start", json!({}))
+        .await
+        .expect("thread/start");
+    let thread_id = started["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    assert_eq!(started["serviceTier"], Value::Null);
+
+    let models = harness
+        .request("model/list", json!({}))
+        .await
+        .expect("model/list");
+    assert_eq!(
+        models["data"][0]["serviceTiers"],
+        json!([
+            {"id": "fast", "name": "Fast", "description": "2x faster"},
+            {"id": "ultrafast", "name": "Ultrafast", "description": "Max throughput"}
+        ])
+    );
+
+    harness
+        .request(
+            "thread/settings/update",
+            json!({"threadId": thread_id, "serviceTier": "ultrafast"}),
+        )
+        .await
+        .expect("ultrafast");
+    let note1 = harness.next("thread/settings/updated").await;
+    assert_eq!(
+        note1["params"]["threadSettings"]["serviceTier"],
+        "ultrafast"
+    );
+
+    harness
+        .request(
+            "thread/settings/update",
+            json!({"threadId": thread_id, "serviceTier": "fast"}),
+        )
+        .await
+        .expect("fast");
+    let note2 = harness.next("thread/settings/updated").await;
+    assert_eq!(note2["params"]["threadSettings"]["serviceTier"], "fast");
+
+    harness
+        .request(
+            "thread/settings/update",
+            json!({"threadId": thread_id, "serviceTier": null}),
+        )
+        .await
+        .expect("null clears to standard");
+    let note3 = harness.next("thread/settings/updated").await;
+    assert_eq!(
+        note3["params"]["threadSettings"]["serviceTier"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn model_switch_updates_speed_tiers_and_unshadows_fast_command() {
+    let model_opt = |current: &str| {
+        json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current,
+            "options": [
+                {"value": "opus", "name": "Opus"},
+                {"value": "haiku", "name": "Haiku"}
+            ]
+        })
+    };
+    let speed_opt = json!({
+        "id": "fast",
+        "name": "Fast mode",
+        "description": "Faster responses on supported models",
+        "category": "speed",
+        "type": "boolean",
+        "currentValue": false
+    });
+    let scenario = json!({
+        "config_options": [model_opt("opus"), speed_opt],
+        "model_config_options": {
+            "haiku": [model_opt("haiku")],
+            "opus": [model_opt("opus"), speed_opt]
+        },
+        "commands": [
+            {"name": "fast", "description": "Agent custom /fast"},
+            {"name": "help", "description": "Help"}
+        ]
+    });
+    let mut harness = Harness::start(HarnessConfig {
+        scenario: Some(scenario),
+        ..HarnessConfig::default()
+    })
+    .await;
+
+    let thread_id = harness.start_thread().await;
+    // Wait until initial commands arrive (with `fast` filtered out while on Opus).
+    loop {
+        let cmds = harness.next("acpc/availableCommands/updated").await;
+        let names: Vec<&str> = cmds["params"]["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .filter_map(|cmd| cmd["name"].as_str())
+            .collect();
+        if !names.is_empty() {
+            assert_eq!(names, vec!["help"]);
+            break;
+        }
+    }
+
+    // Switching to `haiku` removes `category: "speed"`, triggers catalog refresh,
+    // and restores the agent's own `/fast` command.
+    harness
+        .request(
+            "thread/settings/update",
+            json!({"threadId": thread_id, "model": "haiku"}),
+        )
+        .await
+        .expect("switch to haiku");
+    let cmds_after_haiku = harness.next("acpc/availableCommands/updated").await;
+    let names_after_haiku: Vec<&str> = cmds_after_haiku["params"]["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .filter_map(|cmd| cmd["name"].as_str())
+        .collect();
+    assert_eq!(names_after_haiku, vec!["fast", "help"]);
+
+    let models_haiku = harness
+        .request("model/list", json!({}))
+        .await
+        .expect("model/list haiku");
+    assert_eq!(models_haiku["data"][0]["serviceTiers"], json!([]));
+
+    // Switching back to `opus` restores `serviceTiers` and filters `/fast` again.
+    harness
+        .request(
+            "thread/settings/update",
+            json!({"threadId": thread_id, "model": "opus"}),
+        )
+        .await
+        .expect("switch to opus");
+    let cmds_after_opus = harness.next("acpc/availableCommands/updated").await;
+    let names_after_opus: Vec<&str> = cmds_after_opus["params"]["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .filter_map(|cmd| cmd["name"].as_str())
+        .collect();
+    assert_eq!(names_after_opus, vec!["help"]);
+
+    let models_opus = harness
+        .request("model/list", json!({}))
+        .await
+        .expect("model/list opus");
+    assert_eq!(models_opus["data"][0]["serviceTiers"][0]["name"], "Fast");
+}

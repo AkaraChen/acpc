@@ -122,6 +122,10 @@ impl ThreadState {
         models::current_effort(&self.config_options)
     }
 
+    pub(crate) fn service_tier(&self) -> Option<String> {
+        models::current_service_tier(&self.config_options)
+    }
+
     pub(crate) fn apply_session_setup(
         &mut self,
         config_options: Option<Vec<acp::SessionConfigOption>>,
@@ -272,10 +276,8 @@ fn on_session_update(bridge: &mut Bridge, agent: &str, notification: acp::Sessio
             return;
         }
         acp::SessionUpdate::ConfigOptionUpdate(update) => {
-            thread.config_options = update.config_options.clone();
-            emit.push(settings_updated(thread, bridge.options.yolo));
-            crate::ext::session_config_updated(thread, &mut emit);
-            emit_all(bridge, emit);
+            let options = update.config_options.clone();
+            apply_config_options_update(bridge, &thread_id, options);
             return;
         }
         acp::SessionUpdate::CurrentModeUpdate(update) => {
@@ -356,6 +358,33 @@ fn on_session_update(bridge: &mut Bridge, agent: &str, notification: acp::Sessio
         // Summary text is not rendered by the Codex compaction cell.
         acp::SessionUpdate::CompactionSummaryChunk(_) => {}
         _ => {}
+    }
+    emit_all(bridge, emit);
+}
+
+pub(crate) fn apply_config_options_update(
+    bridge: &mut Bridge,
+    thread_id: &str,
+    options: Vec<acp::SessionConfigOption>,
+) {
+    let mut emit = Vec::new();
+    let Some(thread) = bridge.threads.get_mut(thread_id) else {
+        return;
+    };
+    if thread.config_options == options {
+        return;
+    }
+    let catalog_changed = models::catalog_capabilities_changed(&thread.config_options, &options);
+    let commands_changed = models::speed_command_names(&thread.config_options)
+        != models::speed_command_names(&options);
+    thread.config_options = options;
+    emit.push(settings_updated(thread, bridge.options.yolo));
+    crate::ext::session_config_updated(thread, &mut emit);
+    if commands_changed {
+        crate::ext::commands_updated(thread, &mut emit);
+    }
+    if catalog_changed {
+        crate::ext::invalidate_model_catalog(thread, &mut emit);
     }
     emit_all(bridge, emit);
 }
@@ -483,7 +512,7 @@ fn adopt_new_session(
     let Some(options) = response
         .config_options
         .clone()
-        .filter(|_| settings.model.is_some() || settings.effort.is_some())
+        .filter(|_| !settings.is_empty())
     else {
         adopt_new_session_now(bridge, conn, id, agent, cwd, connection, response, fork);
         return;
@@ -732,13 +761,8 @@ pub(crate) fn start_turn(
             tracing::warn!("failed to apply turn settings: {error}");
         }
         move |bridge: &mut Bridge| {
-            let Some(thread) = bridge.threads.get_mut(&thread_id_owned) else {
-                return;
-            };
             if let Some(options) = options {
-                thread.config_options = options;
-                let notification = settings_updated(thread, bridge.options.yolo);
-                bridge.notify(notification);
+                apply_config_options_update(bridge, &thread_id_owned, options);
             }
             let Some(thread) = bridge.threads.get_mut(&thread_id_owned) else {
                 return;
@@ -761,18 +785,23 @@ pub(crate) fn start_turn(
     });
 }
 
-/// Model/effort the client asked for alongside a turn or settings update.
+/// Model/effort/speed the client asked for alongside a turn or settings update.
 #[derive(Default)]
 pub(crate) struct TurnSettings {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<ReasoningEffort>,
+    pub(crate) service_tier: Option<Option<String>>,
 }
 
 impl TurnSettings {
-    /// Apply the model, then the effort. The effort change is worked out from
-    /// the options the model change returned: a new model may offer
-    /// different thought levels. Returns the latest options (if any change
-    /// was made) and the first error.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none() && self.service_tier.is_none()
+    }
+
+    /// Apply the model, effort, and speed tier. The effort and speed changes
+    /// are worked out from the latest options returned after earlier steps:
+    /// a new model may offer different thought levels or speed support.
+    /// Returns the latest options (if any change was made) and the first error.
     pub(crate) async fn apply(
         self,
         connection: &AgentConnection,
@@ -804,6 +833,17 @@ impl TurnSettings {
                 Err(err) => return (changed.then_some(options), Some(err)),
             }
         }
+        if let Some(requested) = &self.service_tier
+            && let Some((config_id, value)) = models::speed_value(&options, requested.as_deref())
+        {
+            match set_option_value(connection, session_id, config_id, value).await {
+                Ok(updated) => {
+                    options = updated;
+                    changed = true;
+                }
+                Err(err) => return (changed.then_some(options), Some(err)),
+            }
+        }
         (changed.then_some(options), None)
     }
 }
@@ -814,11 +854,22 @@ async fn set_select(
     config_id: acp::SessionConfigId,
     value: String,
 ) -> Result<Vec<acp::SessionConfigOption>, String> {
-    let request = acp::SetSessionConfigOptionRequest::new(
-        session_id.clone(),
+    set_option_value(
+        connection,
+        session_id,
         config_id,
         acp::SessionConfigOptionValue::value_id(value),
-    );
+    )
+    .await
+}
+
+async fn set_option_value(
+    connection: &AgentConnection,
+    session_id: &acp::SessionId,
+    config_id: acp::SessionConfigId,
+    value: acp::SessionConfigOptionValue,
+) -> Result<Vec<acp::SessionConfigOption>, String> {
+    let request = acp::SetSessionConfigOptionRequest::new(session_id.clone(), config_id, value);
     connection
         .set_config_option(request)
         .await

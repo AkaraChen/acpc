@@ -91,6 +91,7 @@ const scenarioTitles = [
   { id: "S7", key: "剧本 7", name: "流式打断、并发输入排队与故障注入" },
   { id: "S8", key: "剧本 8", name: "CLI 子命令矩阵与登录鉴权" },
   { id: "S9", key: "剧本 9", name: "ACP 会话标题协议、TUI /rename 与全界面标题展示" },
+  { id: "S10", key: "剧本 10", name: "ACP speed 配置分类、TUI 原生 /fast 开关与带 fast 名模型直选" },
 ];
 
 const evidenceRowsHtml = evidence

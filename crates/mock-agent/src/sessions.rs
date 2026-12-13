@@ -300,6 +300,17 @@ impl MockAgent {
                     invalid_params(format!("unknown config option `{}`", request.config_id))
                 })?;
             apply_config_value(&mut option.kind, &request.value)?;
+            if option.category.as_ref() == Some(&acp::SessionConfigOptionCategory::Model)
+                && let acp::SessionConfigOptionValue::ValueId { value } = &request.value
+                && let Some(next_options) = self.scenario.model_config_options.get(&*value.0)
+            {
+                session.config_options = next_options.clone();
+                if let Some(model_opt) = session.config_options.iter_mut().find(|opt| {
+                    opt.category.as_ref() == Some(&acp::SessionConfigOptionCategory::Model)
+                }) {
+                    let _ = apply_config_value(&mut model_opt.kind, &request.value);
+                }
+            }
             Ok(visible_options(client, &session.config_options).unwrap_or_default())
         });
         let options = match result {

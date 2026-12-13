@@ -282,6 +282,7 @@ pub(crate) fn dispatch(bridge: &mut Bridge, conn: ConnectionId, request: ClientR
             let settings = TurnSettings {
                 model: params.model,
                 effort: params.effort,
+                service_tier: params.service_tier,
             };
             settings_update(bridge, conn, request_id, params.thread_id, settings);
         }
@@ -289,6 +290,9 @@ pub(crate) fn dispatch(bridge: &mut Bridge, conn: ConnectionId, request: ClientR
             let settings = TurnSettings {
                 model: params.model,
                 effort: params.effort,
+                service_tier: params
+                    .service_tier
+                    .or_else(|| params.service_tier_for_turn.map(Some)),
             };
             threads::start_turn(
                 bridge,
@@ -497,12 +501,8 @@ fn settings_update(
     bridge.spawn(async move {
         let (options, error) = settings.apply(&connection, &session_id, options).await;
         Box::new(move |bridge: &mut Bridge| {
-            if let Some(options) = options
-                && let Some(thread) = bridge.threads.get_mut(&thread_id)
-            {
-                thread.config_options = options;
-                let notification = threads::settings_updated(thread, bridge.options.yolo);
-                bridge.notify(notification);
+            if let Some(options) = options {
+                threads::apply_config_options_update(bridge, &thread_id, options);
             }
             match error {
                 Some(message) => bridge.respond_error(conn, id, INTERNAL_ERROR, message),
@@ -542,20 +542,12 @@ fn set_config_option(
         let result = connection.set_config_option(request).await;
         move |bridge: &mut Bridge| match result {
             Ok(response) => {
-                if let Some(thread) = bridge.threads.get_mut(&thread_id) {
-                    thread.config_options = response.config_options;
-                }
                 bridge.respond(
                     conn,
                     id,
                     codex_app_server_protocol::AcpcSessionConfigSetResponse {},
                 );
-                if let Some(thread) = bridge.threads.get(&thread_id) {
-                    bridge.notify(threads::settings_updated(thread, bridge.options.yolo));
-                    let mut emit = Vec::new();
-                    crate::ext::session_config_updated(thread, &mut emit);
-                    threads::emit_all(bridge, emit);
-                }
+                threads::apply_config_options_update(bridge, &thread_id, response.config_options);
             }
             Err(err) => bridge.respond_error(conn, id, INTERNAL_ERROR, err.message),
         }

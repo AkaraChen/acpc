@@ -15,7 +15,7 @@ use toml_edit::Item;
 use crate::threads::TurnSettings;
 
 /// Keys of the TUI's config.toml that the bridge saves.
-const SAVED_KEYS: &[&str] = &["model", "model_reasoning_effort"];
+const SAVED_KEYS: &[&str] = &["model", "model_reasoning_effort", "service_tier"];
 
 /// Apply the saved-key edits to the config file at `path`. A null value
 /// removes the key. Returns whether the file changed.
@@ -55,7 +55,8 @@ pub(crate) fn save_edits(path: &Path, edits: &[ConfigEdit]) -> std::io::Result<b
     Ok(changed)
 }
 
-/// The default model and effort saved by `/model`, for a new session to start with.
+/// The default model, effort, and service tier saved by `/model` / `/fast`,
+/// for a new session to start with.
 pub(crate) fn saved_defaults(path: &Path) -> TurnSettings {
     let Some(doc) = std::fs::read_to_string(path)
         .ok()
@@ -69,6 +70,10 @@ pub(crate) fn saved_defaults(path: &Path) -> TurnSettings {
         effort: text("model_reasoning_effort").and_then(|effort| {
             serde_json::from_value::<ReasoningEffort>(Value::String(effort)).ok()
         }),
+        service_tier: text("service_tier")
+            .map(|tier| tier.trim().to_string())
+            .filter(|tier| !tier.is_empty())
+            .map(|tier| (tier != "default").then_some(tier)),
     }
 }
 
@@ -139,5 +144,34 @@ mod tests {
         assert!(save_edits(&path, &[edit("model", Value::Null)]).expect("save"));
         let saved = std::fs::read_to_string(&path).expect("read");
         assert!(!saved.contains("model"));
+    }
+
+    #[test]
+    fn saves_and_reads_service_tier_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        assert_eq!(saved_defaults(&path).service_tier, None);
+
+        assert!(save_edits(&path, &[edit("service_tier", json!("fast"))]).expect("save fast"));
+        assert_eq!(
+            saved_defaults(&path).service_tier,
+            Some(Some("fast".to_string()))
+        );
+
+        assert!(
+            save_edits(&path, &[edit("service_tier", json!("ultrafast"))]).expect("save ultrafast")
+        );
+        assert_eq!(
+            saved_defaults(&path).service_tier,
+            Some(Some("ultrafast".to_string()))
+        );
+
+        assert!(
+            save_edits(&path, &[edit("service_tier", json!("default"))]).expect("save default")
+        );
+        assert_eq!(saved_defaults(&path).service_tier, Some(None));
+
+        assert!(save_edits(&path, &[edit("service_tier", Value::Null)]).expect("clear"));
+        assert_eq!(saved_defaults(&path).service_tier, None);
     }
 }

@@ -1,6 +1,7 @@
 //! The scenario file. Every field is optional; omitted fields fall back to
 //! the built-in demo agent (see [`Scenario::default`]).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -36,6 +37,9 @@ pub struct Scenario {
     /// in-memory state only.
     pub state_dir: Option<PathBuf>,
     pub config_options: Vec<SessionConfigOption>,
+    /// Optional replacement `config_options` applied when the `"model"` option
+    /// switches to the matching model value.
+    pub model_config_options: BTreeMap<String, Vec<SessionConfigOption>>,
     pub modes: Option<SessionModeState>,
     pub commands: Vec<AvailableCommand>,
     /// Sessions that already exist when the agent starts.
@@ -165,6 +169,7 @@ impl Default for Scenario {
             require_auth_for_prompts: false,
             state_dir: None,
             config_options: demo_config_options(),
+            model_config_options: BTreeMap::new(),
             modes: Some(demo_modes()),
             commands: demo_commands(),
             sessions: Vec::new(),
